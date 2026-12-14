@@ -376,8 +376,10 @@ final class Gpu {
         // and on a 1.3 driver it only adds a layer that turned app rendering slower than
         // the CPU path), both before settling for a services-only phone boot.
         if (device == Device.PHONE) {
-            if (fullFailed < 2) order.add(new Attempt(Driver.SYSTEM, true, false, Probe.YES, true));
-            if (fullFailed < 1) order.add(new Attempt(Driver.SYSTEM, true, false, Probe.YES));
+            if (fullFailed == 0 || 2 < fullFailed)
+                order.add(new Attempt(Driver.SYSTEM, true, false, Probe.YES, true));
+            if (fullFailed == 0 || 1 < fullFailed)
+                order.add(new Attempt(Driver.SYSTEM, true, false, Probe.YES));
             order.add(new Attempt(Driver.SYSTEM, true, false, Probe.APPS));
             if (shim) order.add(new Attempt(Driver.SYSTEM, true, true, Probe.APPS));
         }
