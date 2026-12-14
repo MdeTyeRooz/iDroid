@@ -1,0 +1,222 @@
+# The APK, built on one Linux runner by hand: the Mali-G68 lab's build of every branch under
+# arena/, without the beta/release jobs of apk.yml. Two things apk.yml cannot do here are done
+# differently below, both spelled out:
+#
+#   * The Mac-made parts (camera provider, speaker driver, IPA installer, DNS bridge, location
+#     daemon and the Metal bundles) are taken from tiann/iDroid's own build of the same sources
+#     — the `ios` artifact of upstream run 49282947744 (commit 73f15079) — instead of a Mac run
+#     of ours. A guard under "iOS parts (kept)" fails the run loudly if the files those parts are
+#     built from ever differ from 73f15079's, so a stale artifact can never slip into an APK.
+#     The parts are then kept in this repository's own cache (key: the same sources' hash), so
+#     later builds need neither the network nor that artifact, which expires after a day.
+#
+#   * The signing key is not a secret and not a key made per run: it is kept in the cache under
+#     `android-signing-key-v1` (path build/debug.keystore), the same key every build, so every
+#     build installs over the last one. If the cache entry ages out (some idle days) one more
+#     fresh key is made and kept again — and then that build is a reinstall, once.
+#
+# Everything else is apk.yml's build job as it is: the same toolchains, the same kept GPU
+# working copies and Turnip, the same "every part is in it" check, and the same artifact name.
+name: APK (Mali-G68 lab)
+
+on:
+  push:
+    branches: ['arena/**']
+    paths-ignore: ['site/**', '**/*.md', '.github/workflows/site.yml', '.github/workflows/issues.yml', '.github/workflows/pr-review.yml', '.github/workflows/docker.yml', '.github/ISSUE_TEMPLATE/**', '.github/scripts/**', '.github/prompts/**']
+  workflow_dispatch:
+
+concurrency:
+  group: apk-g68-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read   # downloading the ios artifact from tiann/iDroid (a public repository)
+
+env:
+  RVG_COMMITTED_METALLIBS: 1
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    env:
+      NDK_VERSION: 29.0.14206865
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0   # all of the history and its tags: the app's version (scripts/build-apk.sh)
+
+      - name: Patch series
+        run: scripts/test-gpu-patches.sh series
+
+      - name: Toolchains
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          NDK="$ANDROID_HOME/ndk/$NDK_VERSION"
+          [ -d "$NDK" ] || yes | "$SDKMANAGER" "ndk;$NDK_VERSION" >/dev/null
+          test -d "$NDK"
+          echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
+          JAR="$ANDROID_HOME/platforms/android-36/android.jar"
+          [ -f "$JAR" ] || yes | "$SDKMANAGER" "platforms;android-36" >/dev/null
+          test -f "$JAR"
+          command -v ninja >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q ninja-build; }
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache-dependency-path: tools/fwprep/go.sum
+
+      # The same kept-working-copies scheme as apk.yml (which see for the why).
+      - uses: actions/cache/restore@v6
+        id: gpu
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            work/src/reims-vgpu
+            work/src/metal2vulkan
+          key: gpu-linux-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/patches/metal2vulkan/**') }}
+          restore-keys: gpu-linux-
+
+      - uses: actions/cache@v6
+        id: driver
+        with:
+          path: build/gpu/driver
+          key: driver-${{ hashFiles('gpu/sources.lock', 'gpu/patches/mesa/**', 'scripts/build-gpu.sh', 'scripts/source-terms.py', 'gpu/host/vulkan_shim.*', 'gpu/host/vulkan_adapt*', 'gpu/env.sh', '.github/workflows/apk.yml') }}
+
+      - name: GPU sources
+        env:
+          SOURCES: ${{ steps.driver.outputs.cache-hit == 'true' && 'reims-vgpu metal2vulkan' || '' }}
+        run: |
+          IDX=work/src/reims-vgpu/.git/index
+          WAS=$(git -C work/src/reims-vgpu rev-parse -q --verify HEAD 2>/dev/null || true)
+          if [ -f $IDX ]; then touch -r $IDX "$RUNNER_TEMP/index-time"; fi
+          if scripts/gpu-sources.sh $SOURCES; then
+            if [ -f "$RUNNER_TEMP/index-time" ] && [ "$(git -C work/src/reims-vgpu rev-parse HEAD)" = "$WAS" ]; then
+              touch -r "$RUNNER_TEMP/index-time" $IDX
+            fi
+          else
+            for d in work/src/reims-vgpu work/src/metal2vulkan; do
+              git -C $d status --short | head -20
+              git -C $d log --oneline -30 | cat || true
+            done
+            find work/src/reims-vgpu work/src/metal2vulkan -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} +
+            scripts/gpu-sources.sh $SOURCES
+          fi
+          cd work/src/reims-vgpu
+          rustup toolchain install   # the one its rust-toolchain.toml names
+          rustup target add aarch64-linux-android
+
+      - name: ikernel
+        run: scripts/build.sh
+
+      # The key that every build signs with (build-apk.sh takes build/debug.keystore as it is).
+      - uses: actions/cache@v6
+        id: keystore
+        with:
+          path: build/debug.keystore
+          key: android-signing-key-v1
+      - name: Signing key
+        if: steps.keystore.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p build
+          keytool -genkeypair -keystore build/debug.keystore -storepass android -keypass android -alias debug -keyalg RSA \
+            -keysize 2048 -validity 10000 -dname "CN=iDroid debug" >/dev/null 2>&1
+          test -f build/debug.keystore
+
+      # The ios parts: from this repository's cache where they are kept, else tiann/iDroid's own
+      # build of the same sources (the ios artifact of upstream run 49282947744), kept here after.
+      # The key is the hash of everything those parts are made from, as apk.yml's ios-kept has it.
+      - name: iOS parts key
+        id: ioskey
+        run: |
+          INPUTS=$(git ls-files -s -- guest site/idroid-logo.svg scripts/build-camera.sh \
+            scripts/build-audio.sh scripts/build-installer.sh scripts/build-dns.sh \
+            scripts/build-location.sh \
+            scripts/build-gpu.sh gpu/env.sh gpu/sources.lock gpu/patches/reims-vgpu gpu/bundle \
+            .github/workflows/apk.yml)
+          [ -n "$INPUTS" ]
+          echo "key=ios-$(echo "$INPUTS" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v6
+        id: kept
+        with:
+          path: build/ios
+          key: ${{ steps.ioskey.outputs.key }}
+      - name: iOS parts (from upstream's build of the same sources)
+        if: steps.kept.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Fail loudly rather than ship stale parts: the files these are built from must be
+          # 73f15079's (upstream run 49282947744) exactly.
+          if ! git diff --quiet 73f1507 HEAD -- guest gpu/bundle gpu/patches/reims-vgpu \
+              gpu/sources.lock gpu/env.sh scripts/build-camera.sh scripts/build-audio.sh \
+              scripts/build-installer.sh scripts/build-dns.sh scripts/build-location.sh; then
+            echo "::error::the ios inputs changed since 73f1507 (upstream run 49282947744):" \
+              "a Mac build of the new sources is needed before this APK can be built"
+            git diff --stat 73f1507 HEAD -- guest gpu/bundle gpu/patches/reims-vgpu \
+              gpu/sources.lock gpu/env.sh scripts/build-camera.sh scripts/build-audio.sh \
+              scripts/build-installer.sh scripts/build-dns.sh scripts/build-location.sh
+            exit 1
+          fi
+          mkdir -p build/ios
+          gh run download 49282947744 -R tiann/iDroid -n ios -D build/ios
+          test -f build/ios/ios.tar
+      - uses: actions/cache/save@v6
+        if: steps.kept.outputs.cache-hit != 'true'
+        with:
+          path: build/ios
+          key: ${{ steps.ioskey.outputs.key }}
+      - name: Camera provider, speaker driver, IPA installer, DNS bridge, location daemon and Metal bundles (kept)
+        run: |
+          tar -xf build/ios/ios.tar -C build
+          tar -tf build/ios/ios.tar | cut -d/ -f1-3 | sort -u
+
+      - name: GPU library and host
+        run: scripts/build-gpu.sh lib host
+      - uses: actions/cache/save@v6
+        if: steps.gpu.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            work/src/reims-vgpu
+            work/src/metal2vulkan
+          key: ${{ steps.gpu.outputs.cache-primary-key }}
+
+      - name: Turnip and libadrenotools (gpu-host --driver)
+        if: steps.driver.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q bison flex glslang-tools
+          # Ubuntu's Meson is older than the one Mesa's meson.build asks for.
+          python3 -m pip install --user --break-system-packages meson mako packaging pyyaml
+          PATH="$HOME/.local/bin:$PATH" scripts/build-gpu.sh driver
+
+      - name: APK
+        id: apk
+        run: |
+          scripts/build-apk.sh | tee build/apk.log
+          # Every part is in it: build-apk.sh only warns about a missing one.
+          if grep '^build-apk.sh: no' build/apk.log; then exit 1; fi
+          NAME=iDroid-$(git rev-parse --short HEAD)
+          mkdir -p out && cp build/apk/idroid.apk "out/$NAME.apk"
+          (cd out && sha256sum "$NAME.apk" | tee "$NAME.apk.sha256")
+          echo "NAME=$NAME" >> "$GITHUB_ENV"
+          # The signing key's fingerprint: the same every build, which is what lets a build
+          # install over the last one.
+          keytool -printcert -jarfile "out/$NAME.apk" | grep -A1 'SHA256:' || true
+
+      - name: GPU driver selection
+        run: |
+          CP="build/apk/classes:$ANDROID_HOME/platforms/android-36/android.jar"
+          mkdir -p build/gpu-tests
+          javac --release 8 -Xlint:-options -cp "$CP" -d build/gpu-tests tests/android/GpuDriverTest.java
+          java -cp "build/gpu-tests:$CP" dev.idroid.panel.GpuDriverTest
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.NAME }}
+          path: out/
+          if-no-files-found: error
