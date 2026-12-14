@@ -1,0 +1,497 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Catalin Stochita <stochitacatalin@gmail.com>
+Date: Sun, 13 Dec 2026 09:30:45 +0200
+Subject: [PATCH] Hold two samples as four where a device renders four but not
+ two
+
+Every Apple GPU renders two samples, and iOS takes them for granted: the
+wallpaper extension (MercuryPosterExtension) asks supportsTextureSampleCount:
+for 2, logs "MTLDevice does not support sampleCount: 2" and draws nothing
+where the answer is no. A Vulkan device need render only one and four, and
+ARM's Mali-G78 (r38p0) renders 1, 4, 8 and 16, so the wallpaper was black.
+
+Where a device renders four samples into every kind of attachment but not
+two (device::held_sample_count), the translator answers yes for 2 and
+holds Metal's two samples as four: a texture's image and its attachments,
+a pass with no attachment, and a pipeline's rasterization take four, and
+Metal's sample i is Vulkan's 2i and 2i + 1, which the pipeline's sample
+mask spreads its bits over. The resolve averages to the same color; the
+device rasterizes at its own four positions, not Metal's two.
+
+What would show Vulkan's four samples instead of Metal's two is refused,
+not drawn otherwise: a fragment function that reads [[sample_id]] or
+[[sample_mask]], writes [[sample_mask]] or interpolates at the sample
+(Unsupported{PairedSamples, NotImplemented}), and a blit copy between such
+a texture and a buffer (TextureBytesCause::MultisamplePaired). Such a
+device offers no programmable sample positions, as before.
+
+lavapipe also renders 1, 4 and 8 but not 2: its tests now expect 2
+answered, held as 4.
+
+Runtime: textures, attachments and passes of two samples are made at
+four on such a device (RUNTIME_VERSION bumped).
+
+Tested on a Galaxy S21 Ultra (Mali-G78, r38p0, through gpu-host
+--adapt): the wallpaper draws, with no refused pipeline and no abort.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Catalin Stochita <stochitacatalin@gmail.com>
+---
+ .../metal2vulkan-runtime/src/blit/samples.rs  |  5 ++
+ crates/metal2vulkan-runtime/src/error.rs      |  4 ++
+ crates/metal2vulkan-runtime/src/pass.rs       |  5 +-
+ crates/metal2vulkan-runtime/src/texture.rs    | 16 +++++-
+ .../runtime-sources.sha256                    |  2 +-
+ crates/metal2vulkan/src/cache/mod.rs          |  4 +-
+ crates/metal2vulkan/src/device/metal.rs       | 51 +++++++++++++++++--
+ crates/metal2vulkan/src/device/mod.rs         |  2 +-
+ .../metal2vulkan/src/device/tests/subgroup.rs | 28 ++++++++--
+ crates/metal2vulkan/src/error/mod.rs          |  5 ++
+ .../metal2vulkan/src/pipeline/compile/api.rs  |  3 +-
+ .../src/pipeline/link/graphics.rs             | 44 +++++++++++++++-
+ .../src/pipeline/private_state.rs             | 15 ++++++
+ .../src/tests/engine_private_render_state.rs  | 45 ++++++++++++++++
+ 14 files changed, 211 insertions(+), 18 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/blit/samples.rs b/crates/metal2vulkan-runtime/src/blit/samples.rs
+index e0a0346a6d4cc1991575a0bfa5be89266ee87583..1f9809ec942d01c8d9de0e71a9dc840c5fa675d6 100644
+--- a/crates/metal2vulkan-runtime/src/blit/samples.rs
++++ b/crates/metal2vulkan-runtime/src/blit/samples.rs
+@@ -158,6 +158,11 @@ fn check(
+             cause,
+         })
+     };
++    // A buffer holds Metal's samples, which an image of two held as four does not
++    // (`held_sample_count`).
++    if texture.paired_samples() {
++        return Err(refused(TextureBytesCause::MultisamplePaired));
++    }
+     let (vk_aspect, aspect) = aspect(&side, option)?;
+     // The texture's element reads its depth where its format has one, else its stencil.
+     let metal = formats::aspects(pixel_format).map(A::from);
+diff --git a/crates/metal2vulkan-runtime/src/error.rs b/crates/metal2vulkan-runtime/src/error.rs
+index 905432d66a6ba1a0a6eeed33d0258f5f41522091..f02f2c6101bb0cecce4ec0673459092f480f79b0 100644
+--- a/crates/metal2vulkan-runtime/src/error.rs
++++ b/crates/metal2vulkan-runtime/src/error.rs
+@@ -1929,6 +1929,10 @@ pub enum TextureBytesCause {
+     /// A blit copy out of the stencil of a multisample texture of depth and stencil both, whose
+     /// element of set 1's sampled-image array reads its depth.
+     MultisampleStencilBesideDepth,
++    /// A blit copy of a multisample texture of two samples, which the device holds as four
++    /// (`metal2vulkan::device::held_sample_count`): the buffer's bytes are Metal's two samples
++    /// a texel, the image's Vulkan's four.
++    MultisamplePaired,
+     /// A texture held as its planes ([`Buffer::new_ycbcr_texture`](crate::Buffer::new_ycbcr_texture)),
+     /// by [`Texture::replace_region`](crate::Texture::replace_region),
+     /// [`Texture::get_bytes`](crate::Texture::get_bytes) or a blit copy: its texels are two planes'
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index 8fffa33a72419dafc3f1da14d303c4573d6ac81b..82dec4743f2abf798b811fec0c9d103d8393e7ed 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -1426,7 +1426,10 @@ impl Pass {
+             if (size.iter().zip(core.limits.max_framebuffer)).any(|(&side, max)| side > max) {
+                 return Err(gap(RenderPassKind::NoAttachment));
+             }
+-            pass.samples = vk::SampleCountFlags::from_raw(count);
++            pass.samples = vk::SampleCountFlags::from_raw(metal2vulkan::device::held_sample_count(
++                core.translator.profile(),
++                count,
++            ));
+             level = size;
+         }
+         for (axis, set) in [d.render_target_width, d.render_target_height]
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index a1dd937c8d07b147d78bde4fb2559f16deff1316..eb519078baa59873ae9d24e2171ee2fcb7e5234b 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -4318,7 +4318,9 @@ fn form(core: &Core, d: &TextureDescriptor, usage: TextureUsage) -> Result<Plan,
+         (false, false, true) => vk::ImageLayout::ATTACHMENT_OPTIMAL,
+         (false, false, false) => vk::ImageLayout::GENERAL,
+     };
+-    let samples = vk::SampleCountFlags::from_raw(d.sample_count);
++    // Two samples a device renders as four are held as four (`held_sample_count`).
++    let held = metal2vulkan::device::held_sample_count(core.translator.profile(), d.sample_count);
++    let samples = vk::SampleCountFlags::from_raw(held);
+     // A sampled view selects one aspect: depth where the format has it, else stencil.
+     let view_aspect = if metal_aspects.contains(vk::ImageAspectFlags::DEPTH) {
+         vk::ImageAspectFlags::DEPTH
+@@ -7103,6 +7105,13 @@ pub(crate) trait TextureObject {
+ 
+     /// Whether its image takes the depth and stencil attachment usage: the runtime's own draws
+     /// write a multisample texture's samples through it (`crate::blit`'s sample copies).
++    /// Whether Vulkan holds its samples as more than Metal's (`held_sample_count`): two as four.
++    fn paired_samples(&self) -> bool {
++        let count = self.descriptor().sample_count;
++        metal2vulkan::device::held_sample_count(self.object().core.translator.profile(), count)
++            != count
++    }
++
+     fn depth_stencil_target(&self) -> bool {
+         (self.object().image_of()).is_some_and(|image| {
+             image
+@@ -7658,7 +7667,10 @@ pub(crate) trait TextureObject {
+             extent: [(d.width >> level).max(1), (d.height >> level).max(1)],
+             format,
+             word,
+-            samples: vk::SampleCountFlags::from_raw(d.sample_count),
++            samples: vk::SampleCountFlags::from_raw(metal2vulkan::device::held_sample_count(
++                self.object().core.translator.profile(),
++                d.sample_count,
++            )),
+             linear: image.stand_ins.is_some(),
+             view_usage: usage.unwrap_or(image.made_usage),
+         })
+diff --git a/crates/metal2vulkan-validation/runtime-sources.sha256 b/crates/metal2vulkan-validation/runtime-sources.sha256
+index 383f828736bb68d9af6d12b57173efd739034e51..6ba91808614e0aaac8bfa2d0071acf23ca772376 100644
+--- a/crates/metal2vulkan-validation/runtime-sources.sha256
++++ b/crates/metal2vulkan-validation/runtime-sources.sha256
+@@ -1 +1 @@
+-fab0d75a6d0210aeb5175bc561ac2490351cd83b515161c0d6c08890969fe9ef
++2ebc11f1eb9dee2cd97c89a8c7b5dd59b18c9af2bd09ffc83020b07d7743b645
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 126e01764eeaf9f5ade5b10ac7fea353f1f51aa8..c2a6c8b94c894e66e315eb42d6390faac1150c32 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2438;
++pub const SEMANTICS_VERSION: u32 = 2439;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 629;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2604;
++pub const RUNTIME_VERSION: u32 = 2605;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
+diff --git a/crates/metal2vulkan/src/device/metal.rs b/crates/metal2vulkan/src/device/metal.rs
+index bdb988fceba6eb520e82170aa18c8fb4da07cb73..8dcdbcca8fe3e94475e67f99651f7e95a8c175ff 100644
+--- a/crates/metal2vulkan/src/device/metal.rs
++++ b/crates/metal2vulkan/src/device/metal.rs
+@@ -87,6 +87,52 @@ pub(crate) const TEXTURE_SAMPLE_COUNTS: vk::SampleCountFlags = vk::SampleCountFl
+     .union(vk::SampleCountFlags::COUNT_4)
+     .union(vk::SampleCountFlags::COUNT_8);
+ 
++/// The sample counts a device of `profile` renders into a color, a depth and a stencil attachment
++/// alike.
++fn rendered_sample_counts(profile: &DeviceProfile) -> vk::SampleCountFlags {
++    let l = &profile.fields().limits;
++    l.framebuffer_color_sample_counts
++        & l.framebuffer_depth_sample_counts
++        & l.framebuffer_stencil_sample_counts
++}
++
++/// Whether a device of `profile` holds Metal's two samples as four ([`held_sample_count`]): it
++/// renders four samples into every kind of attachment but not two. Every Apple GPU renders two
++/// (Apple1 onwards: "MSAA sample counts 1, 2, 4" in the feature set tables), and iOS takes them
++/// for granted (the wallpaper extension gives up on a device that answers no); a Vulkan device
++/// need render only one and four (the Vulkan specification's required limits), and an ARM
++/// Mali-G78 (r38p0, Android 15) renders 1, 4, 8 and 16.
++pub(crate) fn pairs_samples(profile: &DeviceProfile) -> bool {
++    let counts = rendered_sample_counts(profile);
++    !counts.contains(vk::SampleCountFlags::COUNT_2)
++        && counts.contains(vk::SampleCountFlags::COUNT_4)
++}
++
++/// The samples Vulkan holds a Metal texture or pipeline of `count` samples at on `profile`: four
++/// for two where the device renders four but not two ([`pairs_samples`]), each Metal sample then
++/// two of Vulkan's, whose resolve averages to the same color; `count` everywhere else. The device
++/// rasterizes at its own four positions, not Metal's two (where the samples are one pair apart
++/// from a pixel's center the coverage they take is near Metal's), and link refuses a fragment
++/// function that reads or writes a sample's index or mask on such a pipeline, whose answers would
++/// be Vulkan's four samples' ([`Feature::PairedSamples`]).
++pub fn held_sample_count(profile: &DeviceProfile, count: u32) -> u32 {
++    match count == 2 && pairs_samples(profile) {
++        true => 4,
++        false => count,
++    }
++}
++
++/// The sample counts `supportsTextureSampleCount:` answers yes for on `profile`: of
++/// [`TEXTURE_SAMPLE_COUNTS`], those the device renders into every kind of attachment, and two
++/// where it holds them as four ([`held_sample_count`]).
++fn metal_sample_counts(profile: &DeviceProfile) -> vk::SampleCountFlags {
++    let counts = rendered_sample_counts(profile) & TEXTURE_SAMPLE_COUNTS;
++    match pairs_samples(profile) {
++        true => counts | vk::SampleCountFlags::COUNT_2,
++        false => counts,
++    }
++}
++
+ /// Metal's read-write tier-1 formats.
+ pub const READ_WRITE_TIER1_FORMATS: &[PixelFormat] = &[
+     PixelFormat::R32Float,
+@@ -215,10 +261,7 @@ impl MetalDeviceProperties {
+             argument_buffers_tier,
+             read_write_texture_tier,
+             max_buffer_length,
+-            raster_sample_counts: l.framebuffer_color_sample_counts
+-                & l.framebuffer_depth_sample_counts
+-                & l.framebuffer_stencil_sample_counts
+-                & TEXTURE_SAMPLE_COUNTS,
++            raster_sample_counts: metal_sample_counts(profile),
+             simd: SimdSupport {
+                 vertex: stage(Stage::Vertex),
+                 fragment: stage(Stage::Fragment),
+diff --git a/crates/metal2vulkan/src/device/mod.rs b/crates/metal2vulkan/src/device/mod.rs
+index 3573e368846cf2fb94615f101f31001d3c29694d..6f124d42deaae529a3dfa70fa25c1e0339fe3cf0 100644
+--- a/crates/metal2vulkan/src/device/mod.rs
++++ b/crates/metal2vulkan/src/device/mod.rs
+@@ -59,7 +59,7 @@ pub use description::{
+ pub use enables::{EnableSet, Exposure};
+ // The mechanism derivation: internal; a pipeline states each mechanism in its `dependencies`.
+ pub(crate) use mechanism::mechanism;
+-pub use metal::{MetalDeviceProperties, SimdSupport, StageSimd};
++pub use metal::{held_sample_count, MetalDeviceProperties, SimdSupport, StageSimd};
+ pub(crate) use profile::whole_point_size;
+ pub use profile::{DeviceProfile, SpirvValidation, IDENTITY_BUFFER_BYTES, KERNEL_BUFFER_BINDINGS};
+ // The vocabulary the device surface reaches: description inputs, and the requirement
+diff --git a/crates/metal2vulkan/src/device/tests/subgroup.rs b/crates/metal2vulkan/src/device/tests/subgroup.rs
+index 4abbcd71f60a50158f59091537bb98411762f6ea..ccb383ca977a7202c4ce30f432f4f486b5f16333 100644
+--- a/crates/metal2vulkan/src/device/tests/subgroup.rs
++++ b/crates/metal2vulkan/src/device/tests/subgroup.rs
+@@ -681,7 +681,7 @@ fn no_profile_answers_more_than_an_apple_gpu() {
+         );
+         assert_eq!(m.max_threadgroup_memory_length, 32 * 1024, "{stem}");
+         let renders = both & l.framebuffer_stencil_sample_counts;
+-        assert_eq!(m.raster_sample_counts, renders & metal, "{stem}");
++        assert_eq!(m.raster_sample_counts, held(renders) & metal, "{stem}");
+         assert_eq!(m.max_texture_dimension_2d, 16_384, "{stem}");
+     }
+     let pascal = device("nvidia-pascal-linux");
+@@ -689,14 +689,20 @@ fn no_profile_answers_more_than_an_apple_gpu() {
+         pascal.metal_properties().max_threads_per_threadgroup,
+         [1024, 1024, 1024]
+     );
++    // lavapipe renders 1, 4 and 8 samples, not 2, which it holds as 4.
+     let lavapipe = device("lavapipe");
+     assert_eq!(
+         lavapipe.metal_properties().raster_sample_counts,
+         vk::SampleCountFlags::COUNT_1
++            | vk::SampleCountFlags::COUNT_2
+             | vk::SampleCountFlags::COUNT_4
+             | vk::SampleCountFlags::COUNT_8
+     );
++    assert_eq!(crate::device::held_sample_count(lavapipe.profile(), 2), 4);
++    assert_eq!(crate::device::held_sample_count(lavapipe.profile(), 4), 4);
++    assert_eq!(crate::device::held_sample_count(lavapipe.profile(), 1), 1);
+     let m3 = device("moltenvk-m3");
++    assert_eq!(crate::device::held_sample_count(m3.profile(), 2), 2);
+     assert_eq!(
+         m3.metal_properties().raster_sample_counts,
+         vk::SampleCountFlags::COUNT_1
+@@ -723,10 +729,11 @@ fn metal_properties_report_d3_d4_values() {
+         );
+         assert_eq!(
+             m.raster_sample_counts,
+-            l.framebuffer_color_sample_counts
+-                & l.framebuffer_depth_sample_counts
+-                & l.framebuffer_stencil_sample_counts
+-                & (vk::SampleCountFlags::COUNT_1
++            held(
++                l.framebuffer_color_sample_counts
++                    & l.framebuffer_depth_sample_counts
++                    & l.framebuffer_stencil_sample_counts,
++            ) & (vk::SampleCountFlags::COUNT_1
+                     | vk::SampleCountFlags::COUNT_2
+                     | vk::SampleCountFlags::COUNT_4
+                     | vk::SampleCountFlags::COUNT_8),
+@@ -774,3 +781,14 @@ fn metal_properties_report_d3_d4_values() {
+     assert!(m.simd.kernel.matrix);
+     assert!(m.simd.kernel.cross_lane.contains(OpBits::SHUFFLE));
+ }
++
++/// The sample counts a device rendering `renders` answers `supportsTextureSampleCount:` for
++/// before Metal's own counts are kept: `renders`, and 2 where it renders 4 but not 2, which it
++/// holds as 4 (`device::held_sample_count`).
++fn held(renders: vk::SampleCountFlags) -> vk::SampleCountFlags {
++    use vk::SampleCountFlags as S;
++    match !renders.contains(S::COUNT_2) && renders.contains(S::COUNT_4) {
++        true => renders | S::COUNT_2,
++        false => renders,
++    }
++}
+diff --git a/crates/metal2vulkan/src/error/mod.rs b/crates/metal2vulkan/src/error/mod.rs
+index 0c364de624cb607fac09d377da8a4261ac8e0a72..dddbaae5256236f886dcd423875b7284d3b7f3c8 100644
+--- a/crates/metal2vulkan/src/error/mod.rs
++++ b/crates/metal2vulkan/src/error/mod.rs
+@@ -821,6 +821,11 @@ pub enum Feature {
+     /// under sample shading sees only the bits of the samples it shades, and nothing gathers a
+     /// pixel's sample invocations.
+     PixelCoverageAtSampleRate,
++    /// A fragment function that reads `[[sample_id]]` or `[[sample_mask]]`, writes
++    /// `[[sample_mask]]`, or interpolates at the sample, on a pipeline of two samples a device
++    /// holds as four (`device::held_sample_count`): its invocations and masks would be Vulkan's
++    /// four samples', not Metal's two.
++    PairedSamples,
+     /// Too many interface components or locations.
+     InterfaceComponents,
+     /// A fragment input without a vertex or mesh output of its key and type: a Metal link error
+diff --git a/crates/metal2vulkan/src/pipeline/compile/api.rs b/crates/metal2vulkan/src/pipeline/compile/api.rs
+index a3e6a5e7aad3ea317f876ae3cde048006236abd0..1fb3c6adc0fc52b5fd67f0396567a720aa0e0c1c 100644
+--- a/crates/metal2vulkan/src/pipeline/compile/api.rs
++++ b/crates/metal2vulkan/src/pipeline/compile/api.rs
+@@ -962,7 +962,8 @@ impl Device {
+         graphics.sample_mask = crate::pipeline::private_state::sample_mask(
+             d,
+             fragment.as_ref().map(|f| f.artifact()),
+-        )?;
++        )?
++        .map(|mask| crate::pipeline::private_state::held_mask(p, d.raster_sample_count, mask));
+         crate::pipeline::private_state::alpha_tested(d, fragment.as_ref().map(|f| f.artifact()))?;
+         crate::pipeline::private_state::depth_compares_clamped(
+             d,
+diff --git a/crates/metal2vulkan/src/pipeline/link/graphics.rs b/crates/metal2vulkan/src/pipeline/link/graphics.rs
+index 4c05482253cd3a56fa52c408215d45ba3634500f..cd5603dec6879f9ca26dbaa4db68d1b495345e1b 100644
+--- a/crates/metal2vulkan/src/pipeline/link/graphics.rs
++++ b/crates/metal2vulkan/src/pipeline/link/graphics.rs
+@@ -667,7 +667,8 @@ pub fn graphics_state(
+             .iter()
+             .any(|d| matches!(d.slot.kind, crate::pipeline::sym::ResourceKind::InputAttachment(_)))
+     });
+-    let rasterization_samples = samples(r.raster_sample_count)?;
++    let rasterization_samples = samples(crate::device::held_sample_count(p, r.raster_sample_count))?;
++    paired_samples(r, fs, p)?;
+     // A fetched attachment or input attachment is read at the invocation's own
+     // sample by a stage compiled for a multisampled pipeline, and at the pixel by one compiled
+     // for one sample (see the module docs): a stage compiled for the other kind declares an image
+@@ -842,6 +843,47 @@ fn reads_primitive_id(io: &StageIo) -> bool {
+ /// (`[[position]]`'s z and w, `[[point_coord]]`, `[[barycentric_coord]]`, a centroid varying) read
+ /// where Vulkan evaluates them, noted by the compile layer. A function that writes memory runs as
+ /// any other, as many times as the device runs it (`PrecisionNote::DeviceFragmentRuns`).
++/// Refuses `Unsupported{PairedSamples, NotImplemented}` the fragment function `fs` of a pipeline
++/// whose two samples the device holds as four (`device::held_sample_count`) where it reads or
++/// writes a sample's index or mask, or interpolates at the sample: Vulkan would run and mask it
++/// at four samples, where Metal does at two.
++fn paired_samples(
++    r: &RenderLinkInputs,
++    fs: Option<&StageInterface>,
++    p: &DeviceProfile,
++) -> Result<(), Error> {
++    let Some(fs) = fs else {
++        return Ok(());
++    };
++    if crate::device::held_sample_count(p, r.raster_sample_count) == r.raster_sample_count {
++        return Ok(());
++    }
++    let io = &fs.io;
++    let by_sample = [
++        StageBuiltin::SampleId,
++        StageBuiltin::SampleMaskIn,
++        StageBuiltin::SampleMaskOut,
++    ]
++    .iter()
++    .any(|b| io.builtins.contains(b));
++    let at_sample = io.inputs.iter().any(|v| {
++        matches!(
++            v.role,
++            IoRole::Varying {
++                interpolation: Some(Interpolation::Smooth {
++                    sampling: Sampling::Sample,
++                    ..
++                }),
++                ..
++            }
++        )
++    });
++    match by_sample || at_sample {
++        true => Err(Unsupported::not_implemented(Feature::PairedSamples).into()),
++        false => Ok(()),
++    }
++}
++
+ fn sample_invocations(
+     r: &RenderLinkInputs,
+     fs: Option<&StageInterface>,
+diff --git a/crates/metal2vulkan/src/pipeline/private_state.rs b/crates/metal2vulkan/src/pipeline/private_state.rs
+index dfe3680184e7a955c27a7ff26a6448b16bc7aa2d..57f259c9f7aaa4bda01580653b8cd507e7326763 100644
+--- a/crates/metal2vulkan/src/pipeline/private_state.rs
++++ b/crates/metal2vulkan/src/pipeline/private_state.rs
+@@ -373,6 +373,21 @@ pub(crate) fn sample_mask(
+     }
+ }
+ 
++/// Vulkan's sample mask on `p` for Metal's `mask` of a pipeline of `samples` samples, its bits
++/// past the count clear ([`applied_masks`]): Metal's sample `i` is Vulkan's `2i` and `2i + 1`
++/// where the device holds two samples as four (`device::held_sample_count`); `mask` itself
++/// elsewhere.
++pub(crate) fn held_mask(p: &crate::device::DeviceProfile, samples: u32, mask: u32) -> u32 {
++    if crate::device::held_sample_count(p, samples) == samples {
++        return mask;
++    }
++    let pair = |i: u32| match mask >> i & 1 {
++        1 => 0b11 << (2 * i),
++        _ => 0,
++    };
++    pair(0) | pair(1)
++}
++
+ /// Metal's logic operations by the low four bits of `logicOperation` (Direct3D's order), as
+ /// Vulkan's.
+ const LOGIC_OPS: [vk::LogicOp; 16] = [
+diff --git a/crates/metal2vulkan/src/tests/engine_private_render_state.rs b/crates/metal2vulkan/src/tests/engine_private_render_state.rs
+index 870f039e8f0820a9464f00f8075a7fa008c5b56d..fb980b2ea60c51599171a2d11e1d126080869c48 100644
+--- a/crates/metal2vulkan/src/tests/engine_private_render_state.rs
++++ b/crates/metal2vulkan/src/tests/engine_private_render_state.rs
+@@ -26,6 +26,9 @@
+ //!   it (the coverage at 8 samples, where Metal was not measured). A compute pipeline's `needs_custom_border_color_samplers`, which changes nothing, keeps
+ //!   its key.
+ //!
++//! - Two samples on a device that renders four but not two (lavapipe) are rasterized as four, the
++//!   sample mask's bits each a pair of them, and a function reading `[[sample_mask]]` refused.
++//!
+ //! `llvm-as` assembles the fixtures; a missing tool skips visibly. No GPU is used.
+ 
+ use std::path::Path;
+@@ -1044,3 +1047,45 @@ fn the_compute_custom_border_color_flag_keeps_the_pipeline() {
+         assert_eq!(kept.key, base.key, "{stem}");
+     }
+ }
++
++/// Two samples on a device that renders four but not two (lavapipe) are held as four
++/// (`device::held_sample_count`): the pipeline rasterizes four, and Metal's sample `i` of the
++/// sample mask is Vulkan's `2i` and `2i + 1`; a device that renders two (MoltenVK) keeps them. A
++/// fragment function that reads `[[sample_mask]]` is refused there `PairedSamples`.
++#[test]
++fn two_samples_a_device_does_not_render_are_held_as_four() {
++    use crate::vk::SampleCountFlags as S;
++    let (Some(lib), Some(rate)) = (fixture("rt6_render_state"), fixture("sample_rate")) else {
++        return;
++    };
++    for (stem, samples, masks) in [
++        ("lavapipe", S::COUNT_4, [0x0, 0x3, 0xc, 0xf]),
++        ("moltenvk-m3", S::COUNT_2, [0x0, 0x1, 0x2, 0x3]),
++    ] {
++        let dev = device(stem);
++        let what = format!("{stem} 2x");
++        let base = compile(&dev, &render(&lib, 2), &what);
++        assert_eq!(base.graphics.rasterization_samples, samples, "{what}");
++        assert_eq!(base.graphics.sample_mask, None, "{what}");
++        for (mask, want) in [0u64, 1, 2].into_iter().zip(masks) {
++            let mut d = render(&lib, 2);
++            d.private.sample_mask = mask;
++            let masked = compile(&dev, &d, &what);
++            assert_eq!(masked.graphics.sample_mask, Some(want), "{what} {mask:#x}");
++        }
++        let mut reads = render(&lib, 2);
++        reads.fragment = Some(StageSource::Function(FunctionDescriptor::new(
++            rate.function("sample_rate_coverage").expect("function"),
++        )));
++        reads.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA32Uint));
++        let made = dev.compile_render_pipeline(&reads, &Budget::standard());
++        match stem {
++            "lavapipe" => assert_eq!(
++                made.map(|_| ()),
++                Err(Unsupported::not_implemented(Feature::PairedSamples).into()),
++                "{what}"
++            ),
++            _ => assert!(made.is_ok(), "{what}: {:?}", made.err()),
++        }
++    }
++}
