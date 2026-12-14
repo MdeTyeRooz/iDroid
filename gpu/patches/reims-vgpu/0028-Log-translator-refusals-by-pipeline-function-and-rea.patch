@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid <idroid@localhost>
+Date: Mon, 14 Dec 2026 22:05:59 +0000
+Subject: [PATCH] Log translator refusals by pipeline function and reason
+
+---
+ .../src/rt_platform/unbuilt.rs                | 59 ++++++++++++++++---
+ 1 file changed, 51 insertions(+), 8 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/unbuilt.rs b/crates/reims-vgpu-vulkan/src/rt_platform/unbuilt.rs
+index 7bfca01b6fa27f4c51a3879176aa97d503868eae..ef7cf5b8d3bb2a968213636020321d006feef9f6 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/unbuilt.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/unbuilt.rs
+@@ -37,9 +37,10 @@
+ //! names the functions it runs ([`naming_functions`]), the first line of each kind written there
+ //! names them, each by its role, its library's file, its index and its name, as the boot
+ //! diagnostics name a refused state's AIR, so the user's log says which of the guest's functions rt
+-//! refused; no `NSError`, and no line past the first of its kind, names them. The boot
+-//! diagnostics' refusal-keys line counts every refusal of rt's they count by the functions its
+-//! site names, each by its role, its library's file and its index, with no name
++//! refused; no `NSError` names them. A translator's detail line is written once per distinct
++//! typed reason and named function set, so one pipeline's first refusal cannot hide another's.
++//! The boot diagnostics' refusal-keys line counts every refusal of rt's they count by the functions
++//! its site names, each by its role, its library's file and its index, with no name
+ //! ([`named_keys`], `super::diag::RefusalKeys`), so the log names every function refused, not
+ //! only the first of each kind. A texture rt makes none of for its pixel format
+ //! (`Gap::TextureFormat`) is counted under its format's own code
+@@ -436,15 +437,32 @@ fn diagnosed(sel: &'static str, error: &rt::Error) {
+ /// name, as structure alone (a texture's descriptor; a view's and its texture's; a copy's kind,
+ /// textures, places, buffer layout and what its textures share; a pass's attachments and store
+ /// actions; a draw's primitive type and its pipeline state's rasterization fields, its formats and
+-/// the pass's where rt refused them, and the viewports a command set). A caller that
+-/// names `what` calls it before it counts the refusal, whose own call here ([`rt_refused`],
+-/// [`diagnosed`]) then writes nothing. Every count of the diagnostics' calls here, so each name
+-/// the counts give has its line. Counts nothing.
++/// the pass's where rt refused them, and the viewports a command set). Translator errors are
++/// written once per distinct typed reason and named function set; other refusal kinds remain once
++/// per name. A caller that names `what` calls it before it counts the refusal, whose own call here
++/// ([`rt_refused`], [`diagnosed`]) then writes nothing. Every count of the diagnostics' calls here,
++/// so each name the counts give has its line. Counts nothing.
+ pub fn refusal_detail(sel: &'static str, error: &rt::Error, what: Option<&dyn std::fmt::Display>) {
+     let Some(name) = super::diag::refusal_name(error) else {
+         return;
+     };
+-    if first_named(name.clone()) {
++    let first = match error {
++        rt::Error::Translation { .. } => {
++            let functions = named();
++            if functions.is_empty() {
++                first_named(name.clone())
++            } else {
++                let context = format!(
++                    "{sel}; {functions}; {}; {}",
++                    told(error),
++                    what.map(|w| w.to_string()).unwrap_or_default()
++                );
++                first_translation_detail(name.clone(), context)
++            }
++        }
++        _ => first_named(name.clone()),
++    };
++    if first {
+         say(&detail_line(sel, error, &name, what));
+     }
+ }
+@@ -456,6 +474,13 @@ fn first_named(name: String) -> bool {
+     SAID.lock().insert(name)
+ }
+ 
++/// Whether the translator's detail line is the first for typed reason `name` and `context`:
++/// notes it. The context is used only for deduplication, never written by this helper.
++fn first_translation_detail(name: String, context: String) -> bool {
++    static SAID: Mutex<BTreeSet<(String, String)>> = Mutex::new(BTreeSet::new());
++    SAID.lock().insert((name, context))
++}
++
+ /// The line [`refusal_detail`] writes of rt's `error` of the call `sel`, of the kind `name`, and
+ /// what the call asked of rt, `what`, where it names it: rt's error as [`told`] gives it and, but
+ /// for the translator's refusal, whose fields can name the guest's functions and symbols, as it
+@@ -1311,6 +1336,24 @@ mod tests {
+         assert!(!first_named(kind.to_owned()));
+     }
+ 
++    /// A translator's typed reason is reported once per named function set, without repeating
++    /// the same line for pipeline-cache retries.
++    #[test]
++    fn translator_detail_is_first_per_reason_and_function_set() {
++        let kind = "test-translation-detail".to_owned();
++        let first = "fragment #1 primitive_image_fragment".to_owned();
++        assert!(first_translation_detail(kind.clone(), first.clone()));
++        assert!(!first_translation_detail(kind.clone(), first));
++        assert!(first_translation_detail(
++            kind.clone(),
++            "fragment #2 primitive_gradient_fragment".to_owned()
++        ));
++        assert!(first_translation_detail(
++            "test-translation-other-kind".to_owned(),
++            "fragment #1 primitive_image_fragment".to_owned()
++        ));
++    }
++
+     /// The first of each feature the translator refuses has its line, naming the feature and what
+     /// it needs, as structure alone, and the attachment it is tied to; no name of the guest's (a
+     /// function's, a symbol's) is in it. An error of the translator's that refuses no feature is
