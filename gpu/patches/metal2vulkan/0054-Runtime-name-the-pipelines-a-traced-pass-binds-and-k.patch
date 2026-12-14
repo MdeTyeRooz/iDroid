@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Watcharapong Namsaeng <kongwatcharapongemail@gmail.com>
+Date: Mon, 14 Dec 2026 08:54:59 +0700
+Subject: [PATCH] Runtime: name the pipelines a traced pass binds, and keep
+ each dumped module
+
+M2V_TRACE_PASSES now appends the handle of every graphics pipeline a
+sampled render pass binds (^handle) to that pass's span, and
+M2V_DUMP_SPIRV logs each made pipeline's handle beside its modules and
+writes each module under its own sequence number, as a module handle
+the driver reuses after a destroy no longer overwrites an earlier file.
+Together they map a pass's GPU time to the SPIR-V that ran in it.
+
+Upstream-Status: Pending
+Signed-off-by: Watcharapong Namsaeng <kongwatcharapongemail@gmail.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/metal2vulkan-runtime/src/pass_trace.rs     | 11 +++++++++++
+ crates/metal2vulkan-runtime/src/render.rs         |  9 ++++++++-
+ crates/metal2vulkan-runtime/src/render_encoder.rs |  4 ++++
+ 3 files changed, 23 insertions(+), 1 deletion(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/pass_trace.rs b/crates/metal2vulkan-runtime/src/pass_trace.rs
+index cffd2b78ef97304cb3dba4487ebd500a31b6162a..17ad24aa0eb68b88a6154106e188e792002fa414 100644
+--- a/crates/metal2vulkan-runtime/src/pass_trace.rs
++++ b/crates/metal2vulkan-runtime/src/pass_trace.rs
+@@ -140,6 +140,17 @@ impl Trace {
+         }
+     }
+ 
++    /// The graphics pipeline a draw of the open pass binds, by its handle (`^handle`).
++    pub(crate) fn pipeline(&mut self, handle: u64) {
++        if self.open {
++            let label = &mut self.spans.last_mut().unwrap().label;
++            let tag = format!("^{handle:x}");
++            if !label.ends_with(&tag) {
++                label.push_str(&tag);
++            }
++        }
++    }
++
+     pub(crate) fn interrupt(&mut self) {
+         if self.open {
+             self.spans.last_mut().unwrap().interrupts += 1;
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 0534006f68c69880ef9e305abea1165eed3568ab..d557ae2936ac0200b3dfe70313cb614dcf524127 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -3084,6 +3084,10 @@ impl RenderCompiled {
+         if made.is_err() {
+             eprintln!("metal2vulkan: pipeline not made: {}", described());
+         }
++        if let (true, Ok(p)) = (kept, &made) {
++            use ash::vk::Handle as _;
++            eprintln!("metal2vulkan: pipeline object {:x}: {}", p.as_raw(), described());
++        }
+         made
+     }
+ }
+@@ -3147,7 +3151,10 @@ fn stage_module(
+     if let Some(dir) = std::env::var_os("M2V_DUMP_SPIRV") {
+         use ash::vk::Handle as _;
+         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+-        let name = format!("{:x}.spv", module.as_raw());
++        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++        let name = format!("{seq:06}-{:x}.spv", module.as_raw());
++        eprintln!("metal2vulkan: module {:x} file {name}", module.as_raw());
+         let _ = std::fs::write(std::path::Path::new(&dir).join(name), bytes);
+     }
+     Ok(Module {
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index a814d2e154c2bd10072deb9acd6bc21ce7c33396..5b271db45630d300e94ebe7b5dfdc17a923c87ef 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -4306,6 +4306,10 @@ impl RenderCommandEncoder {
+         }
+         self.wrote |= writes_memory;
+         (self.drew, self.pass_drew) = (true, true);
++        if let Some(trace) = building.pass_trace() {
++            use ash::vk::Handle as _;
++            trace.pipeline(pipeline.as_raw());
++        }
+         let (bind, first) = building.bind_graphics(&self.core, pipeline);
+         // Set 2 before the first draw of the command buffer whose pipeline reads it.
+         if planes {
