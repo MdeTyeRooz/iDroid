@@ -86,6 +86,9 @@ from `files/gpu-host.log` / `logcat.txt`, in `files/` of the app:
 | `gpu-host: wire 3, region …, features …` | the Vulkan device was created on the small floor — the GPU path is up |
 | `surfaces: in place, cached …` | surface sharing is live |
 | `the GPU's host is up (…, for selected services)` | `SERVICES` mode: selected services (MercuryPosterEx, CollectionsPoster, cameracaptured) render on the GPU; the rest runs on the CPU |
+| `the GPU's host is up (the device's driver, everything on GPU, YES)` | the compositor (`backboardd`) and SwiftUI's RenderBox draw on the GPU — the full-GPU rung (level 2) |
+| `the GPU's host is up (the device's driver, YES)` | the compositor draws on the GPU, RenderBox stays on the CPU — level 1 |
+| `the GPU's host is up (the device's driver, APPS)` | apps and posters on the GPU, the compositor on the CPU — the settled rung |
 | `gpu-host: passing on select services` | the same, from the other side |
 | `rt-refused-no-device` before the wire line | a refusal before the device existed (probe attempts) — look at the tail: if the wire line came later, the device was found |
 | `rt-shared-flushes`, `rt-texture-block-held-bytes-most` (tail) | workload counters — a nonzero draw/flush count means the GPU drew |
@@ -93,6 +96,36 @@ from `files/gpu-host.log` / `logcat.txt`, in `files/` of the app:
 
 Settings › diagnostics shows "CPU (limited GPU acceleration)" in this state:
 that string is the `SERVICES` level, and its label predates the GPU path.
+
+## The full-GPU rungs, and how one that fails steps down
+
+The phone's ladder tries, in order, before the settled apps-on-GPU boot:
+
+1. **everything on GPU** (`YES`, `full`): `backboardd` and RenderBox on the GPU —
+   no `--gpu-not backboardd`, no `RB_DISABLE_GPU`. Blurs and backdrops stay
+   render passes on every rung (compute kernels keep their tile in an
+   imageblock, slower on mobile GPUs for the same picture).
+2. **the compositor on the GPU** (`YES`): `backboardd` on the GPU, RenderBox
+   kept on the CPU (`RB_DISABLE_GPU=1`) — the widgets and rounded corners
+   whose shaders read the attachment they draw into.
+3. **apps on the GPU** (`APPS`, `--gpu-not backboardd`): the rung the device
+   settled on.
+
+A rung above 3 is a **trial**: `gpu-full-try` (beside the root, in the app's
+home) records the level it chose. The installer daemon writes `home-ready`
+when the Home Screen is up, and the app then deletes the trial record. A boot
+that ends without its Home Screen leaves the record; the next boot reads it as
+a failure and writes `gpu-full-failed`, the level above which nothing is tried
+again. Two files, so a rung that lands does not lift the ban of a higher rung
+that did not. Both are stamped with the package and system: a new APK or a
+system change starts the trials again. To retry by hand, delete both files
+(`adb shell rm /data/data/dev.idroid.panel/files/gpu-full-try …gpu-full-failed`
+or from the app's files), then start iOS.
+
+What a trial cannot see: the Home Screen can come up while a picture is wrong
+(black widgets, a broken glass). The log's `the GPU's host is up (…)` line
+names the rung in force — say which one it names when reporting a picture, and
+what the screen shows is always the acceptance test.
 
 ## the test loop
 

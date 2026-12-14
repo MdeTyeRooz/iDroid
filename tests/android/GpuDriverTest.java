@@ -8,38 +8,58 @@ import java.util.Arrays;
 import java.util.List;
 
 public class GpuDriverTest {
-    private static void checkAttempt(Gpu.Attempt a, Gpu.Driver driver, boolean small, boolean adapt, Gpu.Probe mode) {
-        if (a.driver != driver || a.small != small || a.adapt != adapt || a.probe != mode)
+    private static void checkAttempt(Gpu.Attempt a, Gpu.Driver driver, boolean small, boolean adapt,
+            Gpu.Probe mode) {
+        checkAttempt(a, driver, small, adapt, mode, false);
+    }
+
+    private static void checkAttempt(Gpu.Attempt a, Gpu.Driver driver, boolean small, boolean adapt,
+            Gpu.Probe mode, boolean full) {
+        if (a.driver != driver || a.small != small || a.adapt != adapt || a.probe != mode
+                || a.full != full)
             throw new AssertionError(a.name() + " / small=" + a.small + " / " + a.probe);
     }
 
     private static void checkAttempts() {
         List<Gpu.Driver> system = Arrays.asList(Gpu.Driver.SYSTEM);
         List<Gpu.Driver> bundled = Arrays.asList(Gpu.Driver.TURNIP, Gpu.Driver.SYSTEM, Gpu.Driver.PANVK);
-        // All normal drivers, in the requested order, before any small-floor attempt.
-        List<Gpu.Attempt> phone = Gpu.attempts(Device.PHONE, bundled, true, false);
+        // All normal drivers, in the requested order, before any small-floor attempt. The
+        // phone's small floor then tries everything on the GPU (the compositor and
+        // RenderBox), then the compositor on the GPU with RenderBox on the CPU, before the
+        // settled apps-on-GPU attempt (gpu-full-try falls to it where a trial did not land).
+        List<Gpu.Attempt> phone = Gpu.attempts(Device.PHONE, bundled, true, false, 0);
         checkAttempt(phone.get(0), Gpu.Driver.TURNIP, false, false, Gpu.Probe.YES);
         checkAttempt(phone.get(1), Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
         checkAttempt(phone.get(2), Gpu.Driver.PANVK, false, false, Gpu.Probe.EXPERIMENTAL);
-        checkAttempt(phone.get(3), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.APPS);
-        checkAttempt(phone.get(4), Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
-        checkAttempt(phone.get(5), Gpu.Driver.TURNIP, true, false, Gpu.Probe.SERVICES);
-        checkAttempt(phone.get(6), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.SERVICES);
-        checkAttempt(phone.get(7), Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL);
+        checkAttempt(phone.get(3), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.YES, true);
+        checkAttempt(phone.get(4), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.YES);
+        checkAttempt(phone.get(5), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.APPS);
+        checkAttempt(phone.get(6), Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
+        checkAttempt(phone.get(7), Gpu.Driver.TURNIP, true, false, Gpu.Probe.SERVICES);
+        checkAttempt(phone.get(8), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.SERVICES);
+        checkAttempt(phone.get(9), Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL);
+        // A trial that did not land is not tried again: 2 skips everything-on-GPU,
+        // 1 skips both full-GPU rungs.
+        List<Gpu.Attempt> afterFull = Gpu.attempts(Device.PHONE, bundled, true, false, 2);
+        if (afterFull.size() != 9) throw new AssertionError("everything-on-GPU rung not skipped");
+        checkAttempt(afterFull.get(3), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.YES);
+        List<Gpu.Attempt> afterYes = Gpu.attempts(Device.PHONE, bundled, true, false, 1);
+        if (afterYes.size() != 8) throw new AssertionError("full-GPU rungs not skipped");
+        checkAttempt(afterYes.get(3), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.APPS);
         // A package without the shim still tries the apps on the small floor, and retains
         // the wallpaper and camera path.
-        List<Gpu.Attempt> bare = Gpu.attempts(Device.PHONE, system, false, false);
-        if (bare.size() != 3) throw new AssertionError("unexpected attempt without shim");
-        checkAttempt(bare.get(1), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.APPS);
-        checkAttempt(bare.get(2), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.SERVICES);
-        checkAttempt(Gpu.attempts(Device.PHONE, system, true, true).get(0),
+        List<Gpu.Attempt> bare = Gpu.attempts(Device.PHONE, system, false, false, 0);
+        if (bare.size() != 5) throw new AssertionError("unexpected attempt without shim");
+        checkAttempt(bare.get(3), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.APPS);
+        checkAttempt(bare.get(4), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.SERVICES);
+        checkAttempt(Gpu.attempts(Device.PHONE, system, true, true, 0).get(0),
                 Gpu.Driver.SYSTEM, false, false, Gpu.Probe.APPS);
-        List<Gpu.Attempt> watch = Gpu.attempts(Device.WATCH, system, true, false);
+        List<Gpu.Attempt> watch = Gpu.attempts(Device.WATCH, system, true, false, 0);
         checkAttempt(watch.get(1), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.APPS);
         checkAttempt(watch.get(2), Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
-        checkAttempt(Gpu.attempts(Device.PAD, system, true, false).get(1),
+        checkAttempt(Gpu.attempts(Device.PAD, system, true, false, 0).get(1),
                 Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
-        checkAttempt(Gpu.attempts(Device.MAC, system, true, false).get(1),
+        checkAttempt(Gpu.attempts(Device.MAC, system, true, false, 0).get(1),
                 Gpu.Driver.SYSTEM, true, true, Gpu.Probe.YES);
     }
 

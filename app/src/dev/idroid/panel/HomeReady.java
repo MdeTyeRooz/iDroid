@@ -34,12 +34,14 @@ final class HomeReady {
     }
 
     private final File dir;
+    private final File home;
     private final PanelView panel;
     private final GuestShare share;
     private FileObserver observer;
 
     HomeReady(Context c, PanelView panel, GuestShare share) {
         this.dir = dir(c);
+        this.home = Kernel.home(c);
         this.panel = panel;
         this.share = share;
     }
@@ -70,6 +72,9 @@ final class HomeReady {
         File f = new File(dir, NAME);
         boolean ready = f.exists();
         panel.onReady(ready, ready ? f.lastModified() : 0L);
-        if (ready) share.start();
+        if (ready) {
+            Gpu.fullLanded(home);  // a full-GPU trial that lands is kept
+            share.start();
+        }
     }
 }
