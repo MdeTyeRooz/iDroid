@@ -273,10 +273,16 @@ final class Gpu {
             Probe mode = driver == Driver.PANVK ? Probe.EXPERIMENTAL : Probe.YES;
             order.add(new Attempt(driver, false, false, appsOnly ? Probe.APPS : mode));
         }
-        // Try the system driver with the adapter before settling for a services-only
-        // phone boot. The small floor cannot promise the iOS compositor's blends.
-        if (shim && device == Device.PHONE)
-            order.add(new Attempt(Driver.SYSTEM, true, true, Probe.APPS));
+        // The small floor cannot promise the iOS compositor's blends: the apps on the GPU,
+        // the compositor on the CPU (Probe.APPS). A phone tries that without the adapter
+        // first — it is for drivers below Vulkan 1.3 (gpu/host/vulkan_adapt.h), and on a
+        // 1.3 driver it only adds a layer that turned app rendering slower than the CPU
+        // path — then with the adapter, which is what a 1.1/1.2 driver needs to be shown
+        // as 1.3. Both before settling for a services-only phone boot.
+        if (device == Device.PHONE) {
+            order.add(new Attempt(Driver.SYSTEM, true, false, Probe.APPS));
+            if (shim) order.add(new Attempt(Driver.SYSTEM, true, true, Probe.APPS));
+        }
         for (Driver driver : drivers) {
             if (device == Device.WATCH)
                 order.add(new Attempt(driver, true, false, Probe.APPS));
