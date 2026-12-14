@@ -194,6 +194,18 @@ jobs:
           python3 -m pip install --user --break-system-packages meson mako packaging pyyaml
           PATH="$HOME/.local/bin:$PATH" scripts/build-gpu.sh driver
 
+      # This fork carries no tags, and without one scripts/build-apk.sh's version line says
+      # "no git tag", which the check below would read as a missing part. Upstream's tags are
+      # fetched where they are reachable; where even that fails, the version is written here.
+      - name: Version
+        run: |
+          git fetch -q --tags https://github.com/tiann/iDroid.git 'refs/tags/*:refs/tags/*' || true
+          if ! git describe --tags --match 'v[0-9]*' >/dev/null 2>&1; then
+            V08=$(git rev-parse 5513f0f)   # v0.8, upstream's tag
+            echo "VERSION_NAME=0.8-$(git rev-list --count $V08..HEAD)-g$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+            echo "VERSION_CODE=$(git rev-list --count HEAD)" >> "$GITHUB_ENV"
+          fi
+
       - name: APK
         id: apk
         run: |
@@ -220,3 +232,17 @@ jobs:
           name: ${{ env.NAME }}
           path: out/
           if-no-files-found: error
+
+      # What failed, in a file: the run's own logs are not always readable from here.
+      - name: Logs (on failure)
+        if: failure()
+        run: |
+          mkdir -p logs
+          find build work -name '*.log' -size -20M -exec cp --parents {} logs/ \; 2>/dev/null || true
+          find logs -type f | head -60
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: logs-${{ github.run_number }}
+          path: logs/
+          if-no-files-found: ignore
