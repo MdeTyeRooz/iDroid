@@ -49,3 +49,7 @@ A-site-calls-the-extended-range-decode-in-a-branch.patch
 Runtime-skip-per-triangle-fetch-splitting-on-ARM-pro.patch
 Runtime-skip-duplicate-pass-start-ALL_COMMANDS-barri.patch
 Runtime-cache-heap_image_requirements-per-TextureDes.patch
+Runtime-raster-order-blend-flag-only-on-input-readin.patch
+Runtime-defer-Mali-own_inputs-with-ATTACHMENT_OPTIMA.patch
+Runtime-use-8x8-compute-workgroups-for-image-only-ke.patch
+Runtime-fragment-scoped-PassHomeBarriers-with-full-s.patch
