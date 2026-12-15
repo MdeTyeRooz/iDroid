@@ -31,7 +31,7 @@ inline constexpr int32_t kPriorityForeground = 100;
 // Maximum group entries accepted in a single MEMORYSTATUS_CMD_GRP_SET_PROPERTIES call.
 inline constexpr size_t kMaxGroupEntries = 512;
 
-// Grace periods against killing an app mid-launch or immediately after swipe-away.
+// Grace periods against killing an app or extension mid-launch or right after backgrounding.
 inline constexpr int64_t kSpawnGraceNs = 2000000000LL;        // 2 s after spawn/suspend
 inline constexpr int64_t kBackgroundGraceNs = 3000000000LL;   // 3 s after entering background
 
@@ -69,8 +69,8 @@ struct MemInfo {
 
 enum class Pressure : uint8_t {
   kNone = 0,
-  kMild = 1,      // shed .appex + older background .app/ (keep 1 most-recent warm)
-  kModerate = 2,  // shed .appex + all eligible background/suspended .app/
+  kMild = 1,      // shed idle .appex + older background .app/ (keep 1 most-recent warm)
+  kModerate = 2,  // shed idle .appex + all eligible background/suspended .app/
   kSevere = 3,    // shed .appex + background .app/ + WebKit helpers + non-core daemons
 };
 
@@ -91,8 +91,10 @@ inline int32_t swap_used_pct(const MemInfo& m) {
   return static_cast<int32_t>(pct);
 }
 
-// Classify host RAM + zRAM swap pressure early enough to shed backgrounded iOS apps
-// before Android's PSI-based lmkd kills the entire dev.idroid.panel process.
+// Classify host RAM + zRAM/RAM Plus pressure early enough to shed backgrounded iOS apps
+// before Android's PSI-based lmkd kills dev.idroid.panel, without thrashing at healthy
+// steady-state headroom (e.g. 8 GiB Android devices with 4-6 GiB zRAM+RAM Plus routinely
+// hold 60-71% swap used while 1.4-2.0 GiB MemAvailable remains free).
 inline Pressure classify_pressure(const MemInfo& m) {
   if (m.total_kb <= 0) return Pressure::kNone;
   const int32_t pct = mem_level_pct(m);
@@ -101,14 +103,14 @@ inline Pressure classify_pressure(const MemInfo& m) {
   const bool large_ram = m.total_kb >= 12LL * 1024 * 1024;
 
   const bool severe_cond =
-      pct < 10 || (swap_pct >= 85 && pct < 18) || (m.avail_kb < 450LL * 1024 && pct < 12);
-  if (severe_cond && (!large_ram || m.avail_kb < 1200LL * 1024)) return Pressure::kSevere;
+      pct < 7 || (swap_pct >= 92 && pct < 12) || (m.avail_kb < 450LL * 1024 && pct < 10);
+  if (severe_cond && (!large_ram || m.avail_kb < 1000LL * 1024)) return Pressure::kSevere;
 
-  const bool mod_cond = pct < 15 || (swap_pct >= 75 && pct < 22);
-  if (mod_cond && (!large_ram || m.avail_kb < 1800LL * 1024)) return Pressure::kModerate;
+  const bool mod_cond = pct < 11 || (swap_pct >= 86 && pct < 16);
+  if (mod_cond && (!large_ram || m.avail_kb < 1400LL * 1024)) return Pressure::kModerate;
 
-  const bool mild_cond = pct < 20 || (swap_pct >= 65 && pct < 26);
-  if (mild_cond && (!large_ram || m.avail_kb < 2400LL * 1024)) return Pressure::kMild;
+  const bool mild_cond = pct < 15 || (swap_pct >= 78 && pct < 20);
+  if (mild_cond && (!large_ram || m.avail_kb < 1800LL * 1024)) return Pressure::kMild;
 
   return Pressure::kNone;
 }
@@ -127,6 +129,20 @@ inline bool is_app(std::string_view gp) {
   return !is_appex(gp) && gp.find(".app/") != std::string_view::npos;
 }
 
+// Lock Screen, Home Screen, Today/News, App Library, Spotlight, Widget, and Control Center
+// UI infrastructure: killing these under mild/moderate pressure causes Lock Screen visual
+// corruption and relentless chronod/SpringBoard respawn stalls.
+inline bool is_system_ui_helper(std::string_view gp) {
+  return gp.find("PosterBoard.app/") != std::string_view::npos ||
+         gp.find("Spotlight.app/") != std::string_view::npos ||
+         gp.find("WidgetRenderer_") != std::string_view::npos ||
+         gp.find("PosterExtension.appex/") != std::string_view::npos ||
+         gp.find("PosterProvider.appex/") != std::string_view::npos ||
+         gp.find("CollectionsPoster.appex/") != std::string_view::npos ||
+         gp.find("InfographPoster.appex/") != std::string_view::npos ||
+         gp.find("ControlCenter") != std::string_view::npos;
+}
+
 struct Candidate {
   int32_t pid = 0;
   int32_t host_pid = 0;
@@ -140,13 +156,38 @@ struct Candidate {
   std::string_view path;
 };
 
-// An `.app/` process is eligible for shedding only when runningboardd explicitly marked it
-// background/idle (0 <= priority <= kPriorityMail) or suspended it (suspend_count > 0),
-// and it is neither protected, capturing camera frames, nor holding foreground priority.
-inline bool is_eligible_background_app(const Candidate& c) {
+// A non-WebKit `.appex/` extension is eligible for Tier 0 shedding only when it is NOT
+// foreground or active-mail/support (`jetsam_priority < kPriorityMail`) and either
+// runningboardd explicitly placed it in an idle/background band (`0..kPriorityBackground`)
+// or suspended it (`suspend_count > 0`). Core UI helpers (Lock Screen posters, Control
+// Center extensions) are shielded from mild/moderate shedding so Lock Screen rendering
+// and Control Center animations do not glitch or churn respawns.
+inline bool is_eligible_appex(const Candidate& c, Pressure pressure = Pressure::kMild) {
+  if (!is_appex(c.path) || is_webkit_helper(c.path) || c.protected_daemon || c.camera_active)
+    return false;
+  if (c.jetsam_priority >= kPriorityMail) return false;
+  if (is_system_ui_helper(c.path)) {
+    if (pressure != Pressure::kSevere) return false;
+    return c.suspend_count > 0 && c.jetsam_priority <= kPriorityBackground;
+  }
+  return c.suspend_count > 0 ||
+         (c.jetsam_priority >= 0 && c.jetsam_priority <= kPriorityBackground);
+}
+
+// An `.app/` process is eligible for Tier 1 shedding only when runningboardd explicitly marked
+// it idle/background (`0 <= priority <= kPriorityBackground`) or suspended it (`suspend_count > 0`),
+// and it is neither protected, capturing camera frames, nor holding foreground/mail priority
+// while unsuspended (so active `prio=40` apps like Calculator/VoiceMemos are not killed live).
+// Core UI host apps (PosterBoard, Spotlight, WidgetRenderer_*) are shielded in mild/moderate.
+inline bool is_eligible_background_app(const Candidate& c, Pressure pressure = Pressure::kMild) {
   if (!is_app(c.path) || c.protected_daemon || c.camera_active) return false;
   if (c.jetsam_priority >= kPriorityForegroundSupport) return false;
-  return c.suspend_count > 0 || (c.jetsam_priority >= 0 && c.jetsam_priority <= kPriorityMail);
+  if (is_system_ui_helper(c.path)) {
+    if (pressure != Pressure::kSevere) return false;
+    return c.suspend_count > 0 && c.jetsam_priority <= kPriorityBackground;
+  }
+  return c.suspend_count > 0 ||
+         (c.jetsam_priority >= 0 && c.jetsam_priority <= kPriorityBackground);
 }
 
 inline int32_t effective_app_priority(const Candidate& c) {
@@ -162,7 +203,7 @@ struct SelectedVictim {
 
 inline int max_total_kills(Pressure p) {
   switch (p) {
-    case Pressure::kMild: return 6;
+    case Pressure::kMild: return 4;
     case Pressure::kModerate: return 10;
     case Pressure::kSevere: return 16;
     case Pressure::kNone: return 0;
@@ -181,10 +222,11 @@ inline int max_app_kills(Pressure p) {
 }
 
 // Selects and orders victims into `out` (up to `out_cap`). Returns the number selected.
-// Order: tier 0 (.appex), tier 1 (eligible background .app/, lowest priority then largest
-// footprint then oldest backgrounded timestamp), tier 2 (WebKit helpers & non-core daemons
-// in kSevere only). In kMild, preserves the 1 most-recently-backgrounded .app/ so toggling
-// between the two most recent apps stays warm.
+// Order: tier 0 (idle/suspended non-UI .appex, lowest priority first), tier 1 (eligible
+// background .app/, lowest priority then largest footprint then oldest backgrounded
+// timestamp), tier 2 (WebKit helpers & non-core daemons in kSevere only). In kMild,
+// preserves the 1 most-recently-backgrounded .app/ so toggling between the two most recent
+// apps stays warm.
 inline int select_victims(const Candidate* cands, int n, Pressure pressure, int64_t now_ns,
                           SelectedVictim* out, int out_cap) {
   if (pressure == Pressure::kNone || n <= 0 || !out || out_cap <= 0) return 0;
@@ -198,7 +240,7 @@ inline int select_victims(const Candidate* cands, int n, Pressure pressure, int6
     for (int i = 0; i < n; ++i) {
       const Candidate& c = cands[i];
       if (c.pid <= 1 || c.host_pid <= 0) continue;
-      if (!is_eligible_background_app(c)) continue;
+      if (!is_eligible_background_app(c, pressure)) continue;
       if (c.spawn_ns > 0 && now_ns > c.spawn_ns && (now_ns - c.spawn_ns) < kSpawnGraceNs) continue;
       const int64_t ts = c.backgrounded_ns > 0 ? c.backgrounded_ns : c.spawn_ns;
       if (preserve_app_idx < 0 || ts > newest_bg) {
@@ -213,12 +255,28 @@ inline int select_victims(const Candidate* cands, int n, Pressure pressure, int6
     if (count < out_cap) out[count++] = SelectedVictim{idx, tier};
   };
 
-  // Tier 0: non-WebKit .appex extensions.
+  // Tier 0: idle/suspended non-WebKit .appex extensions (never foreground/active ones).
+  const int ext_begin = count;
   for (int i = 0; i < n; ++i) {
     const Candidate& c = cands[i];
-    if (c.pid <= 1 || c.host_pid <= 0 || c.protected_daemon || c.camera_active) continue;
-    if (is_appex(c.path) && !is_webkit_helper(c.path)) push(i, 0);
+    if (c.pid <= 1 || c.host_pid <= 0) continue;
+    if (!is_eligible_appex(c, pressure)) continue;
+    if (c.spawn_ns > 0 && now_ns > c.spawn_ns && (now_ns - c.spawn_ns) < kSpawnGraceNs) continue;
+    if (!severe && c.backgrounded_ns > 0 && now_ns > c.backgrounded_ns &&
+        (now_ns - c.backgrounded_ns) < kBackgroundGraceNs) {
+      continue;
+    }
+    push(i, 0);
   }
+  const int ext_end = count;
+  std::sort(out + ext_begin, out + ext_end, [&](const SelectedVictim& a, const SelectedVictim& b) {
+    const Candidate& ca = cands[a.index];
+    const Candidate& cb = cands[b.index];
+    const int32_t pa = effective_app_priority(ca);
+    const int32_t pb = effective_app_priority(cb);
+    if (pa != pb) return pa < pb;
+    return ca.backgrounded_ns < cb.backgrounded_ns;
+  });
 
   // Tier 1: eligible background/suspended .app/ processes.
   const int app_begin = count;
@@ -226,7 +284,7 @@ inline int select_victims(const Candidate* cands, int n, Pressure pressure, int6
     const Candidate& c = cands[i];
     if (c.pid <= 1 || c.host_pid <= 0) continue;
     if (i == preserve_app_idx) continue;
-    if (!is_eligible_background_app(c)) continue;
+    if (!is_eligible_background_app(c, pressure)) continue;
     // Never kill a process still within its initial spawn window (e.g. POSIX_SPAWN_START_SUSPENDED).
     if (c.spawn_ns > 0 && now_ns > c.spawn_ns && (now_ns - c.spawn_ns) < kSpawnGraceNs) continue;
     // Under non-severe pressure, avoid thrashing an app that was just backgrounded seconds ago.

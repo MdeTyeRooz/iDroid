@@ -702,7 +702,7 @@ void shed_under_pressure() {
       s.cand.path = s.path_buf;
       if (jetsam::is_app(s.cand.path) && !s.cand.protected_daemon) {
         ++live_apps;
-        if (jetsam::is_eligible_background_app(s.cand)) ++bg_apps;
+        if (jetsam::is_eligible_background_app(s.cand, pressure)) ++bg_apps;
       }
       ++n;
     }
@@ -710,7 +710,7 @@ void shed_under_pressure() {
   // Read anonymous+swap footprint outside g->lock for eligible background apps so the
   // largest memory hogs are reclaimed first.
   for (int i = 0; i < n; ++i) {
-    if (jetsam::is_eligible_background_app(snaps[i].cand)) {
+    if (jetsam::is_eligible_background_app(snaps[i].cand, pressure)) {
       Memory mem{};
       if (memory(snaps[i].cand.host_pid, mem, /*want_vsize=*/false))
         snaps[i].cand.footprint_bytes = mem.footprint();
@@ -732,15 +732,16 @@ void shed_under_pressure() {
     return;
   }
 
-  // A batch a tick, lowest tier first. Shed processes come back (chronod respawns a shed
-  // widget extension), so not the same path twice in 20 s: re-killing it each second is churn,
-  // not relief. Capacity 512 (> 20 s * 16 severe kills/s = 320), only expired slots reused,
-  // and entries are recorded only after a successful kill.
+  // A batch a tick, lowest tier first. Shed extensions come back quickly (chronod/ExtensionKit
+  // respawn widgets), so hold Tier 0 paths on a 60 s cooldown and Tier 1/2 paths on 20 s:
+  // re-killing extensions every few seconds creates respawn churn rather than memory relief.
   constexpr int kCooldownCap = 512;
-  constexpr int64_t kCooldownNs = 20000000000LL;
+  constexpr int64_t kAppCooldownNs = 20000000000LL;
+  constexpr int64_t kExtCooldownNs = 60000000000LL;
   static struct {
     uint64_t hash;
     int64_t at_ns;
+    int64_t duration_ns;
   } shed[kCooldownCap];
   const int total_budget = jetsam::max_total_kills(pressure);
   const int app_budget = jetsam::max_app_kills(pressure);
@@ -756,14 +757,15 @@ void shed_under_pressure() {
       vh *= 1099511628211ull;
     }
     if (vh == 0) vh = 1;
+    const int64_t cooldown_ns = (tier == 0) ? kExtCooldownNs : kAppCooldownNs;
     bool recent = false;
     int free_slot = -1;
     for (int j = 0; j < kCooldownCap; ++j) {
-      if (shed[j].hash == vh && now - shed[j].at_ns < kCooldownNs) {
+      if (shed[j].hash == vh && now - shed[j].at_ns < shed[j].duration_ns) {
         recent = true;
         break;
       }
-      if (free_slot < 0 && (shed[j].hash == 0 || now - shed[j].at_ns >= kCooldownNs))
+      if (free_slot < 0 && (shed[j].hash == 0 || now - shed[j].at_ns >= shed[j].duration_ns))
         free_slot = j;
     }
     if (recent) continue;
@@ -773,6 +775,7 @@ void shed_under_pressure() {
     if (free_slot >= 0) {
       shed[free_slot].hash = vh;
       shed[free_slot].at_ns = now;
+      shed[free_slot].duration_ns = cooldown_ns;
     }
     logf("ikernel: jetsam: pid %d (%.*s, host %d) tier=%d prio=%d susp=%d rss=%lluMiB "
          "shed at pressure=%d level=%d (avail %ld/%ld kB, swap %ld/%ld kB)",

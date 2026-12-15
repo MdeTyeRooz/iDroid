@@ -51,54 +51,61 @@ void test_abi_layouts() {
 }
 
 void test_pressure_tiers_8gb_phone() {
-  constexpr int64_t k8G = 7800LL * 1024;  // Samsung Galaxy A34 (~7.8 GiB)
-  constexpr int64_t k4GSwap = 4096LL * 1024;
+  constexpr int64_t k8G = 7635LL * 1024;    // Samsung Galaxy A34 (~7.3 GiB usable)
+  constexpr int64_t k6GSwap = 6144LL * 1024; // 4 GiB zRAM + 2 GiB RAM Plus
 
   // Plenty of free RAM and low swap -> kNone.
-  check(j::classify_pressure({k8G, 2500LL * 1024, k4GSwap, 3000LL * 1024}) == j::Pressure::kNone,
+  check(j::classify_pressure({k8G, 2500LL * 1024, k6GSwap, 4000LL * 1024}) == j::Pressure::kNone,
         "8G healthy -> kNone");
 
-  // 18% available (1.4 GiB) -> kMild (triggers before Android lmkd PSI thrashing).
-  check(j::classify_pressure({k8G, 1400LL * 1024, k4GSwap, 3000LL * 1024}) == j::Pressure::kMild,
-        "8G 18% avail -> kMild");
+  // Steady-state Samsung 7.3 GiB: 1.5-1.95 GiB free (19-25%) + 60-71% swap -> MUST be kNone
+  // (no continuous mild-pressure respawn thrashing while >1.4 GiB RAM is free).
+  check(j::classify_pressure({k8G, 1950LL * 1024, k6GSwap, 1900LL * 1024}) == j::Pressure::kNone,
+        "8G 25% avail + 69% swap -> kNone");
+  check(j::classify_pressure({k8G, 1450LL * 1024, k6GSwap, 1800LL * 1024}) == j::Pressure::kNone,
+        "8G 19% avail + 71% swap -> kNone");
 
-  // 23% available BUT zRAM 70% full -> kMild (catches zRAM thrashing early).
-  check(j::classify_pressure({k8G, 1800LL * 1024, k4GSwap, 1200LL * 1024}) == j::Pressure::kMild,
-        "8G 23% avail + 70% swap -> kMild");
+  // 14% available (~1.07 GiB) -> kMild (sheds background apps ahead of Android lmkd).
+  check(j::classify_pressure({k8G, 1070LL * 1024, k6GSwap, 3000LL * 1024}) == j::Pressure::kMild,
+        "8G 14% avail -> kMild");
 
-  // 13% available (1.0 GiB) -> kModerate.
-  check(j::classify_pressure({k8G, 1000LL * 1024, k4GSwap, 2500LL * 1024}) == j::Pressure::kModerate,
-        "8G 13% avail -> kModerate");
+  // 18% available + 80% swap -> kMild.
+  check(j::classify_pressure({k8G, 1400LL * 1024, k6GSwap, 1200LL * 1024}) == j::Pressure::kMild,
+        "8G 18% avail + 80% swap -> kMild");
 
-  // 20% available + 78% swap -> kModerate.
-  check(j::classify_pressure({k8G, 1560LL * 1024, k4GSwap, 900LL * 1024}) == j::Pressure::kModerate,
-        "8G 20% avail + 78% swap -> kModerate");
+  // 10% available (~760 MiB) -> kModerate.
+  check(j::classify_pressure({k8G, 760LL * 1024, k6GSwap, 2500LL * 1024}) == j::Pressure::kModerate,
+        "8G 10% avail -> kModerate");
 
-  // 9% available (700 MiB) -> kSevere.
-  check(j::classify_pressure({k8G, 700LL * 1024, k4GSwap, 2000LL * 1024}) == j::Pressure::kSevere,
-        "8G 9% avail -> kSevere");
+  // 15% available + 87% swap -> kModerate.
+  check(j::classify_pressure({k8G, 1150LL * 1024, k6GSwap, 780LL * 1024}) == j::Pressure::kModerate,
+        "8G 15% avail + 87% swap -> kModerate");
 
-  // 16% available + 88% swap -> kSevere.
-  check(j::classify_pressure({k8G, 1250LL * 1024, k4GSwap, 480LL * 1024}) == j::Pressure::kSevere,
-        "8G 16% avail + 88% swap -> kSevere");
+  // 6% available (~460 MiB) -> kSevere.
+  check(j::classify_pressure({k8G, 460LL * 1024, k6GSwap, 2000LL * 1024}) == j::Pressure::kSevere,
+        "8G 6% avail -> kSevere");
+
+  // 11% available + 93% swap -> kSevere.
+  check(j::classify_pressure({k8G, 840LL * 1024, k6GSwap, 400LL * 1024}) == j::Pressure::kSevere,
+        "8G 11% avail + 93% swap -> kSevere");
 }
 
 void test_pressure_tiers_4gb_and_16gb() {
-  // 4 GiB phone with 1.2 GiB free (30%) -> must be kNone!
+  // 4 GiB phone with 1.2 GiB free (29%) -> kNone; 570 MiB (13%) -> kMild.
   constexpr int64_t k4G = 4096LL * 1024;
   check(j::classify_pressure({k4G, 1200LL * 1024, 0, 0}) == j::Pressure::kNone,
-        "4G 30% avail -> kNone");
-  check(j::classify_pressure({k4G, 700LL * 1024, 0, 0}) == j::Pressure::kMild,
-        "4G 17% avail -> kMild");
+        "4G 29% avail -> kNone");
+  check(j::classify_pressure({k4G, 570LL * 1024, 0, 0}) == j::Pressure::kMild,
+        "4G 13% avail -> kMild");
 
-  // 16 GiB phone with 2.8 GiB free (17.5%) -> guarded by large_ram 2.4 GiB cap -> kNone!
+  // 16 GiB phone with 2.2 GiB free (13%) -> guarded by large_ram 1.8 GiB cap -> kNone!
   constexpr int64_t k16G = 16384LL * 1024;
-  check(j::classify_pressure({k16G, 2800LL * 1024, 0, 0}) == j::Pressure::kNone,
-        "16G 2.8 GiB free -> kNone");
-  check(j::classify_pressure({k16G, 2000LL * 1024, 0, 0}) == j::Pressure::kMild,
-        "16G 2.0 GiB free -> kMild");
-  check(j::classify_pressure({k16G, 1000LL * 1024, 0, 0}) == j::Pressure::kSevere,
-        "16G 1.0 GiB free -> kSevere");
+  check(j::classify_pressure({k16G, 2200LL * 1024, 0, 0}) == j::Pressure::kNone,
+        "16G 2.2 GiB free -> kNone");
+  check(j::classify_pressure({k16G, 1600LL * 1024, 0, 0}) == j::Pressure::kMild,
+        "16G 1.6 GiB free -> kMild");
+  check(j::classify_pressure({k16G, 900LL * 1024, 0, 0}) == j::Pressure::kSevere,
+        "16G 900 MiB free -> kSevere");
 }
 
 j::Candidate make_cand(int32_t pid, const char* path, int32_t prio, int32_t susp,
@@ -133,7 +140,7 @@ void test_victim_selection_protections_and_ranking() {
       // 3: Freshly spawned POSIX_SPAWN_START_SUSPENDED app (500ms old) -> protected by spawn grace!
       make_cand(22, "/Applications/Photos.app/Photos", j::kPriorityUnset, 1,
                 now - 500000000LL, now - 500000000LL, 100),
-      // 4: Widget extension (.appex/) -> Tier 0!
+      // 4: Idle widget extension (.appex/, prio 0) -> Tier 0!
       make_cand(30, "/var/containers/Bundle/Application/X/Stocks.app/PlugIns/StocksWidget.appex/StocksWidget",
                 0, 0, 10 * kSec, 20 * kSec, 80),
       // 5: Older background app (idle prio 0, 150 MiB, bg at t=100s) -> Tier 1!
@@ -201,6 +208,58 @@ void test_victim_selection_protections_and_ranking() {
   check(n_grace_sev == 2, "kSevere bypasses background grace period (still respects spawn grace)");
 }
 
+void test_lockscreen_ui_and_active_extension_protections() {
+  constexpr int64_t kSec = 1000000000LL;
+  const int64_t now = 1000 * kSec;
+
+  std::vector<j::Candidate> ui = {
+      // 0: Foreground Lock Screen wallpaper extension (prio=100) -> NEVER shed even in kSevere!
+      make_cand(101, "/System/Library/ExtensionKit/Extensions/MercuryPosterExtension.appex/MercuryPosterExtension",
+                j::kPriorityForeground, 0, 10 * kSec, 20 * kSec, 120),
+      // 1: Active mail/support extension (prio=40, susp=0) -> NEVER shed even in kSevere!
+      make_cand(102, "/Applications/Maps.app/PlugIns/GeneralMapsWidget.appex/GeneralMapsWidget",
+                j::kPriorityMail, 0, 10 * kSec, 20 * kSec, 60),
+      // 2: Unset-priority unsuspended extension (prio=-1, susp=0) -> NEVER shed!
+      make_cand(103, "/System/Library/ExtensionKit/Extensions/ClockPosterExtension.appex/ClockPosterExtension",
+                j::kPriorityUnset, 0, 10 * kSec, 20 * kSec, 40),
+      // 3: Idle suspended PhotosPosterProvider -> shielded in kMild & kModerate, eligible in kSevere!
+      make_cand(104, "/System/Library/ExtensionKit/Extensions/PhotosPosterProvider.appex/PhotosPosterProvider",
+                j::kPriorityIdle, 1, 10 * kSec, 20 * kSec, 80),
+      // 4: Spotlight (App Library / Today) idle suspended -> shielded in kMild & kModerate, eligible in kSevere!
+      make_cand(105, "/System/Library/CoreServices/Spotlight.app/Spotlight",
+                j::kPriorityIdle, 1, 10 * kSec, 20 * kSec, 90),
+      // 5: PosterBoard idle suspended -> shielded in kMild & kModerate, eligible in kSevere!
+      make_cand(106, "/Applications/PosterBoard.app/PosterBoard",
+                j::kPriorityIdle, 1, 10 * kSec, 20 * kSec, 110),
+      // 6: WidgetRenderer_Default idle suspended -> shielded in kMild & kModerate, eligible in kSevere!
+      make_cand(107, "/System/Library/CoreServices/WidgetRenderer_Default.app/WidgetRenderer_Default",
+                j::kPriorityIdle, 1, 10 * kSec, 20 * kSec, 70),
+      // 7: ControlCenterAppIntentsExtension idle unsuspended -> shielded in kMild, kModerate, AND kSevere (unsuspended)!
+      make_cand(108, "/System/Library/ExtensionKit/Extensions/ControlCenterAppIntentsExtension.appex/ControlCenterAppIntentsExtension",
+                j::kPriorityIdle, 0, 10 * kSec, 20 * kSec, 30),
+      // 8: Active unsuspended app at prio=40 (Calculator/VoiceMemos) -> NEVER shed while unsuspended!
+      make_cand(109, "/Applications/Calculator.app/Calculator",
+                j::kPriorityMail, 0, 10 * kSec, 20 * kSec, 80),
+  };
+
+  j::SelectedVictim out[32];
+  check(j::select_victims(ui.data(), static_cast<int>(ui.size()), j::Pressure::kMild, now, out, 32) == 0,
+        "kMild never sheds Lock Screen/Poster/Spotlight/WidgetRenderer/ControlCenter or prio>=40");
+  check(j::select_victims(ui.data(), static_cast<int>(ui.size()), j::Pressure::kModerate, now, out, 32) == 0,
+        "kModerate never sheds Lock Screen/Poster/Spotlight/WidgetRenderer/ControlCenter or prio>=40");
+
+  int n_sev = j::select_victims(ui.data(), static_cast<int>(ui.size()), j::Pressure::kSevere, now, out, 32);
+  // Only #3 (PhotosPosterProvider susp=1), #4 (Spotlight susp=1), #5 (PosterBoard susp=1),
+  // #6 (WidgetRenderer susp=1) are eligible under kSevere!
+  check(n_sev == 4, "kSevere sheds only suspended idle UI helpers (#3,#4,#5,#6), never fg/active/unsuspended");
+  bool killed_forbidden = false;
+  for (int i = 0; i < n_sev; ++i) {
+    int idx = out[i].index;
+    if (idx == 0 || idx == 1 || idx == 2 || idx == 7 || idx == 8) killed_forbidden = true;
+  }
+  check(!killed_forbidden, "kSevere never kills MercuryPoster(100), GeneralMaps(40), ClockPoster(-1), CC(susp=0), Calculator(40,susp=0)");
+}
+
 }  // namespace
 
 int main() {
@@ -208,6 +267,7 @@ int main() {
   test_pressure_tiers_8gb_phone();
   test_pressure_tiers_4gb_and_16gb();
   test_victim_selection_protections_and_ranking();
+  test_lockscreen_ui_and_active_extension_protections();
   std::printf("jetsamtest: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }
