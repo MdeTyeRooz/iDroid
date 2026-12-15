@@ -48,5 +48,4 @@ A-declared-heap-that-no-command-reaches-by-address-i.patch
 A-site-calls-the-extended-range-decode-in-a-branch.patch
 Runtime-skip-per-triangle-fetch-splitting-on-ARM-pro.patch
 Runtime-skip-duplicate-pass-start-ALL_COMMANDS-barri.patch
-Runtime-back-Memoryless-render-targets-with-TRANSIEN.patch
 Runtime-cache-heap_image_requirements-per-TextureDes.patch

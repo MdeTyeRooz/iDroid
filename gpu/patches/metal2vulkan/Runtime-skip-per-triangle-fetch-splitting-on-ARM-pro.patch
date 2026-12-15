@@ -17,12 +17,13 @@ the inter-draw BY_REGION subpass barrier (in_place_ordered) intact and skip
 only the Adreno-750 per-triangle split/restart loop on VK_DRIVER_ID_ARM_PROPRIETARY.
 Set M2V_SPLIT_MALI_FETCH=1 to force splitting for diagnostics.
 ---
- crates/metal2vulkan-runtime/src/device.rs         | 15 +++++++++++++++
- crates/metal2vulkan-runtime/src/render_encoder.rs |  1 +
- 2 files changed, 16 insertions(+)
+ crates/metal2vulkan-runtime/src/device.rs     | 23 +++++++++++++++++++
+ .../src/render_encoder.rs                     |  1 +
+ .../src/tests/one_path.rs                     | 14 +++++++++++
+ 3 files changed, 38 insertions(+)
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 9e3da3ef894d521b1acac65e564edf9dae2107ef..3d8ea119b658cc4e400911473dd6723dd6383a6a 100644
+index 9e3da3ef894d521b1acac65e564edf9dae2107ef..b4e907d784c1bd5e0aa19f0c6f7aa4de880a1b9b 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
 @@ -316,6 +316,12 @@ pub(crate) struct Core {
@@ -38,22 +39,37 @@ index 9e3da3ef894d521b1acac65e564edf9dae2107ef..3d8ea119b658cc4e400911473dd6723d
      /// `core.shader_clip_distance` enabled on this device: required for the render encoder's
      /// depth-range folding twin (`render_encoder.rs`).
      pub(crate) shader_clip_distance: bool,
-@@ -1111,6 +1117,14 @@ impl Device {
+@@ -954,6 +960,7 @@ impl Device {
+         unsafe { vk_instance.get_physical_device_properties2(raw, &mut properties) };
+         answer(&mut properties.properties.limits);
+         let driver_version = properties.properties.driver_version;
++        let vendor_id = properties.properties.vendor_id;
+         let max_allocations = properties.properties.limits.max_memory_allocation_count;
+         let granularity = properties.properties.limits.buffer_image_granularity;
+         let atom = properties.properties.limits.non_coherent_atom_size;
+@@ -1111,6 +1118,21 @@ impl Device {
          let qualcomm = vulkan12.driver_id == vk::DriverId::QUALCOMM_PROPRIETARY;
          let adreno_two_subpasses = qualcomm;
          let rebinds_arrays = qualcomm;
-+        let arm_implicit_raster_order = vulkan12.driver_id == vk::DriverId::ARM_PROPRIETARY
++        let arm_proprietary = vulkan12.driver_id == vk::DriverId::ARM_PROPRIETARY
++            || (vendor_id == 0x13B5 && vulkan12.driver_id != vk::DriverId::MESA_PANVK);
++        let arm_implicit_raster_order = arm_proprietary
 +            && !capabilities.raster_order
 +            && std::env::var("M2V_SPLIT_MALI_FETCH").as_deref() != Ok("1");
-+        if arm_implicit_raster_order {
-+            eprintln!(
-+                "metal2vulkan: ARM proprietary Mali implicit raster-order fetch enabled (set M2V_SPLIT_MALI_FETCH=1 to force per-triangle splits)"
-+            );
-+        }
++        eprintln!(
++            "metal2vulkan: device: vendor=0x{:04x} driver_id={} driver_version=0x{:08x} raster_order={} tile_image={} feedback_loop={} arm_implicit_ro={}",
++            vendor_id,
++            vulkan12.driver_id.as_raw(),
++            driver_version,
++            capabilities.raster_order,
++            capabilities.tile_image_color_read,
++            capabilities.feedback_loop,
++            arm_implicit_raster_order,
++        );
          let driver_id = vulkan12.driver_id.as_raw();
          if std::env::var_os("M2V_DUMP_SPIRV").is_some() {
              eprintln!(
-@@ -1180,6 +1194,7 @@ impl Device {
+@@ -1180,6 +1202,7 @@ impl Device {
              loop_enable,
              tile_image_color_read: capabilities.tile_image_color_read,
              raster_order: capabilities.raster_order,
@@ -73,3 +89,28 @@ index d54029c563ada57dafd7e4cb0d17fe4598c15e00..17952b33cd00b937f8e2fb171b9212d0
              && self.pass.samples == vk::SampleCountFlags::TYPE_1
              && !self.results.open()
              && topology == vk::PrimitiveTopology::TRIANGLE_LIST
+diff --git a/crates/metal2vulkan-runtime/src/tests/one_path.rs b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+index 0f64fc2fdae9a4327e9782c1061bb629968c4155..8490619c7a971e2a8f3d5a2e7f12a7d0067f288b 100644
+--- a/crates/metal2vulkan-runtime/src/tests/one_path.rs
++++ b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+@@ -110,6 +110,20 @@ const ALLOWED: &[(&str, &str)] = &[
+     ),
+     ("metal2vulkan-runtime/src/device.rs", "driver_id,"),
+     ("metal2vulkan-runtime/src/device.rs", "driver_version,"),
++    (
++        "metal2vulkan-runtime/src/device.rs",
++        "let vendor_id = properties.properties.vendor_id;",
++    ),
++    (
++        "metal2vulkan-runtime/src/device.rs",
++        "|| (vendor_id == 0x13B5 && vulkan12.driver_id != vk::DriverId::MESA_PANVK);",
++    ),
++    (
++        "metal2vulkan-runtime/src/device.rs",
++        "\"metal2vulkan: device: vendor=0x{:04x} driver_id={} driver_version=0x{:08x} raster_order={} tile_image={} feedback_loop={} arm_implicit_ro={}\",",
++    ),
++    ("metal2vulkan-runtime/src/device.rs", "vendor_id,"),
++    ("metal2vulkan-runtime/src/device.rs", "vulkan12.driver_id.as_raw(),"),
+     // The stage cache's key: a stage kept on disk is read back only on the device and driver that
+     // made it, as a Vulkan pipeline cache's header keeps its data to them.
+     (
