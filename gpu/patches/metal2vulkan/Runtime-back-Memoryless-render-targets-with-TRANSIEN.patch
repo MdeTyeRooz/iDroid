@@ -1,0 +1,231 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid <idroid@localhost>
+Date: Tue, 15 Dec 2026 14:42:41 +0000
+Subject: [PATCH] Runtime: back Memoryless render targets with
+ TRANSIENT_ATTACHMENT and LAZILY_ALLOCATED memory
+
+Back MTLStorageModeMemoryless render-target-only depth/stencil and colour
+attachments (both VK_EXT_shader_tile_image and own_inputs INPUT_ATTACHMENT
+render-pass devices such as ARM Mali-G68) with VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT
+and VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT, skipping initial zeroing and pool
+placement so tile-based GPUs keep scratch/MSAA targets in on-chip tile SRAM.
+---
+ crates/metal2vulkan-runtime/src/device.rs  |  14 +++
+ crates/metal2vulkan-runtime/src/texture.rs | 108 +++++++++++++++++++--
+ 2 files changed, 115 insertions(+), 7 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 3d8ea119b658cc4e400911473dd6723dd6383a6a..ae655b6bfd6e9496e61e6400d4baccc0dbb8f0de 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -277,6 +277,10 @@ pub(crate) struct Core {
+     /// The device-local memory types, one bit each: a texture's image takes the first its
+     /// requirements allow.
+     pub(crate) device_local: u32,
++    /// The device-local, lazily allocated memory types (`VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT`),
++    /// one bit each: transient `Memoryless` render-target attachments prefer these so tile-based
++    /// GPUs keep them in on-chip tile SRAM without committing physical DRAM pages.
++    pub(crate) lazily_allocated: u32,
+     unified_memory: bool,
+     /// Whether the device needs the Adreno 840 FlexRender two-subpass own-inputs workaround
+     /// (`VK_DRIVER_ID_QUALCOMM_PROPRIETARY`).
+@@ -1159,6 +1163,15 @@ impl Device {
+                     .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+             })
+             .fold(0, |bits, (index, _)| bits | 1 << index);
++        let lazily_allocated = (0u32..)
++            .zip(capabilities.memory.memory_types_as_slice())
++            .filter(|(_, kind)| {
++                kind.property_flags.contains(
++                    vk::MemoryPropertyFlags::DEVICE_LOCAL
++                        | vk::MemoryPropertyFlags::LAZILY_ALLOCATED,
++                )
++            })
++            .fold(0, |bits, (index, _)| bits | 1 << index);
+ 
+         let work = Work::new();
+         let alignment = memory::buffer_alignment(&device);
+@@ -1184,6 +1197,7 @@ impl Device {
+             memory_types,
+             coherence,
+             device_local,
++            lazily_allocated,
+             unified_memory,
+             adreno_two_subpasses,
+             rebinds_arrays,
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 4b5e777e292009aa54c5a8edcc4f14db205ad43f..1386c73c29efdde56fd5914115398d8bb8ae23c8 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -2329,8 +2329,9 @@ impl Device {
+         };
+         let (mut named, mut first, mut home) = (named, first, home);
+         // A texture the runtime places reads zero until written ([`Zero`]): not one in a heap's
+-        // memory or over a buffer's bytes.
+-        let placed = matches!(source, Source::Plain);
++        // memory, over a buffer's bytes, or a transient memoryless render target (whose image has
++        // no `TRANSFER_DST` usage and whose Metal contents are undefined outside a pass).
++        let placed = matches!(source, Source::Plain) && !plan.transient;
+         // Over an import in place, the import's buffer and the image's offset in it.
+         let mut acquired = None;
+         // In place, where its linear image takes the attachment usage for resolves, the bytes
+@@ -2892,6 +2893,12 @@ pub(crate) struct Plan {
+     /// so at the texture's extent ([`Plan::second_plane`]), so a render pass object of the own
+     /// inputs form takes it as its own input attachment too (`crate::render_pass`).
+     plane_inputs: bool,
++    /// A `StorageMode::Memoryless` render-target-only attachment backed by a
++    /// `VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT` image in `LAZILY_ALLOCATED` device memory
++    /// (`Core::lazily_allocated`). Carries only attachment + transient (and `INPUT_ATTACHMENT` for
++    /// `own_inputs`) usages, obeying `VUID-VkImageCreateInfo-usage-00963`, and skips initial
++    /// zeroing and pool placement.
++    transient: bool,
+ }
+ 
+ impl Plan {
+@@ -2968,6 +2975,7 @@ impl Plan {
+             linear_inputs: false,
+             plane_loop: false,
+             plane_inputs: false,
++            transient: false,
+             view_formats: self.view_formats.clone(),
+             ..*self
+         }
+@@ -2986,6 +2994,7 @@ impl Plan {
+             linear_inputs: false,
+             plane_loop: false,
+             plane_inputs: false,
++            transient: false,
+             ..self.unextended()
+         }
+     }
+@@ -3046,6 +3055,7 @@ impl Plan {
+             linear_inputs: false,
+             plane_loop: false,
+             plane_inputs: false,
++            transient: false,
+             ..*self
+         }
+     }
+@@ -3990,6 +4000,78 @@ fn planned(
+     {
+         return Err(gap(TextureFormatCause::SecondPlane));
+     }
++    // A `Memoryless` render-target-only attachment on a device with `LAZILY_ALLOCATED` memory
++    // takes `VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT` beside its attachment (and for `own_inputs`,
++    // `INPUT_ATTACHMENT`) usage (`VUID-VkImageCreateInfo-usage-00963`), keeping scratch and MSAA
++    // attachments in on-chip tile memory without committing physical DRAM pages.
++    if core.lazily_allocated != 0
++        && d.storage_mode == StorageMode::Memoryless
++        && usage == TextureUsage::RENDER_TARGET
++        && !plan.read
++        && !plan.storage
++        && !plan.extended
++        && plan.attachment_word.is_none()
++        && plan.view_formats.is_empty()
++        && plan.second_of(d).is_none()
++    {
++        let in_place_color_emulation = matches!(
++            plan.emulation,
++            FormatEmulation::Direct | FormatEmulation::AlphaInRed
++        ) || (plan.emulation == FormatEmulation::ExtendedRangeUnorm
++            && pf == PixelFormat::BGR10XR);
++        let ds_transient = plan
++            .aspects
++            .intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL)
++            && plan
++                .usage
++                .contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT);
++        let color_base = plan.aspects == vk::ImageAspectFlags::COLOR
++            && plan.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
++            && in_place_color_emulation;
++        let color_tile_image = color_base && core.tile_image_color_read;
++        let color_own_inputs = color_base
++            && !core.tile_image_color_read
++            && !core.feedback_loop
++            && plan.supported.contains(vk::ImageUsageFlags::INPUT_ATTACHMENT);
++        if ds_transient || color_tile_image || color_own_inputs {
++            let mut transient_usage = (plan.usage
++                & (vk::ImageUsageFlags::COLOR_ATTACHMENT
++                    | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT))
++                | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT;
++            if color_own_inputs {
++                transient_usage |= vk::ImageUsageFlags::INPUT_ATTACHMENT;
++            }
++            let query = plan.query(
++                shape,
++                vk::ImageTiling::OPTIMAL,
++                transient_usage,
++                plan.flags(shape),
++            );
++            if let Some(properties) = core.kept_image_format(kept.facts, kept.counters, &query) {
++                let max = [
++                    properties.max_extent.width,
++                    properties.max_extent.height,
++                    properties.max_extent.depth,
++                ];
++                let fits = d.sample_count.is_power_of_two()
++                    && properties.sample_counts.contains(plan.samples)
++                    && shape.extent.iter().zip(max).all(|(&e, m)| e <= m)
++                    && shape.layers <= properties.max_array_layers;
++                if fits {
++                    plan.usage = transient_usage;
++                    if color_own_inputs && plan.home == vk::ImageLayout::ATTACHMENT_OPTIMAL {
++                        plan.home = vk::ImageLayout::GENERAL;
++                    }
++                    plan.transient = true;
++                    plan.attachment_reads = false;
++                    plan.sampled = None;
++                    plan.cube = false;
++                    plan.resolves = false;
++                    return Ok(plan);
++                }
++            }
++        }
++    }
+     // A square 2D array of six slices or more is made cube-compatible where the device's image
+     // format query takes the flag (`Plan::cube`).
+     let mut cube =
+@@ -4539,6 +4621,7 @@ fn form(
+         linear_inputs: false,
+         plane_loop: false,
+         plane_inputs: false,
++        transient: false,
+     })
+ }
+ 
+@@ -5249,7 +5332,8 @@ impl Made {
+         // A place in a texture block where the image takes the blocks' memory type and the device
+         // does not require an allocation of its own for it (preferring one is no reason): one of
+         // its own length where it is longer than a block.
+-        let placed = dedicated.requires_dedicated_allocation == vk::FALSE
++        let placed = !plan.transient
++            && dedicated.requires_dedicated_allocation == vk::FALSE
+             && bits & (1 << core.memory_type(MemoryClass::Private)) != 0;
+         // Where the device-local memory has no texture block left, memory of its own.
+         let pooled = match placed && matches!(bind, Bind::Pooled) {
+@@ -5290,11 +5374,21 @@ impl Made {
+                 block.base() + place.offset,
+             )
+         } else {
+-            // Vulkan gives every image of no external handle type a device-local type.
++            // Transient memoryless attachments prefer LAZILY_ALLOCATED device-local memory so
++            // tile-based GPUs avoid committing physical DRAM pages when STORE_OP_DONT_CARE discards
++            // the tile. Other images take a device-local type.
++            let lazy = if plan.transient {
++                bits & core.lazily_allocated
++            } else {
++                0
++            };
+             let local = bits & core.device_local;
+-            let memory_type = match local {
+-                0 => bits.trailing_zeros(),
+-                _ => local.trailing_zeros(),
++            let memory_type = if lazy != 0 {
++                lazy.trailing_zeros()
++            } else if local != 0 {
++                local.trailing_zeros()
++            } else {
++                bits.trailing_zeros()
+             };
+             let mut own = vk::MemoryDedicatedAllocateInfo::default().image(image);
+             let allocate = vk::MemoryAllocateInfo::default()
