@@ -10,10 +10,9 @@
 #     The parts are then kept in this repository's own cache (key: the same sources' hash), so
 #     later builds need neither the network nor that artifact, which expires after a day.
 #
-#   * The signing key is not a secret and not a key made per run: it is kept in the cache under
-#     `android-signing-key-v1` (path build/debug.keystore), the same key every build, so every
-#     build installs over the last one. If the cache entry ages out (some idle days) one more
-#     fresh key is made and kept again — and then that build is a reinstall, once.
+#   * Signing uses the repository secret ANDROID_KEYSTORE (the base64-encoded
+#     build/debug.keystore), the same project key as the normal APK workflow. If the secret is
+#     missing or invalid, the build fails rather than producing an APK with a different key.
 #
 # Everything else is apk.yml's build job as it is: the same toolchains, the same kept GPU
 # working copies and Turnip, the same "every part is in it" check, and the same artifact name.
@@ -111,19 +110,19 @@ jobs:
       - name: ikernel
         run: scripts/build.sh
 
-      # The key that every build signs with (build-apk.sh takes build/debug.keystore as it is).
-      - uses: actions/cache@v6
-        id: keystore
-        with:
-          path: build/debug.keystore
-          key: android-signing-key-v1
+      # The project's fixed signing key; build-apk.sh takes build/debug.keystore as it is.
       - name: Signing key
-        if: steps.keystore.outputs.cache-hit != 'true'
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
         run: |
+          if [ -z "$KEYSTORE" ]; then
+            echo "::error::repository secret ANDROID_KEYSTORE is required for the fixed signing key"
+            exit 1
+          fi
           mkdir -p build
-          keytool -genkeypair -keystore build/debug.keystore -storepass android -keypass android -alias debug -keyalg RSA \
-            -keysize 2048 -validity 10000 -dname "CN=iDroid debug" >/dev/null 2>&1
-          test -f build/debug.keystore
+          printf '%s' "$KEYSTORE" | base64 --decode > build/debug.keystore
+          test -s build/debug.keystore
+          keytool -list -keystore build/debug.keystore -storepass android >/dev/null
 
       # The ios parts: from this repository's cache where they are kept, else tiann/iDroid's own
       # build of the same sources (the ios artifact of upstream run 49282947744), kept here after.

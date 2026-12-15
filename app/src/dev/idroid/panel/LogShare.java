@@ -28,6 +28,7 @@ import java.util.zip.ZipOutputStream;
  */
 final class LogShare {
     private static final long LOG_TAIL = 16L << 20, LOGCAT_TAIL = 4L << 20, CRASH_TAIL = 1L << 20;
+    private static final long REFUSED_RECORD_TAIL = 4L << 20;
     private static final int CRASH_REPORTS = 30;
     private static final String[] LOGS = {"ikernel.log", "gpu-host.log", "gpu-probe.log", "fwprep.log", "fwprep-job.log", "fwprep-registry.log"};
     private static final String[] SETTINGS = {"ikernel.args", "ikernel.run", "gpu-host.args"};
@@ -53,6 +54,7 @@ final class LogShare {
                     + "\n\n" + listing(home));
             for (String name : LOGS) tail(out, name, new File(home, name), LOG_TAIL);
             for (String name : SETTINGS) tail(out, name, new File(home, name), LOG_TAIL);
+            refusedRecords(out, new File(home, "gpu/" + Gpu.REFUSED_AIR_DIR));
             logcat(out);
             for (String d : CRASH_DIRS) crashReports(out, new File(home, d));
         }
@@ -118,6 +120,22 @@ final class LogShare {
             out.closeEntry();
         } catch (IOException e) {
             out.closeEntry();  // (one unreadable file does not spoil the rest)
+        }
+    }
+
+    /**
+     * The pipeline refusal records only: AIR and metallib binaries are guest code and are not
+     * shared. Each host process writes its own `records.txt` under `air-<pid>`.
+     */
+    private static void refusedRecords(ZipOutputStream out, File root) throws IOException {
+        File[] attempts = root.listFiles(File::isDirectory);
+        if (attempts == null) return;
+        Arrays.sort(attempts);
+        String prefix = "gpu/" + Gpu.REFUSED_AIR_DIR + "/";
+        for (File attempt : attempts) {
+            if (!attempt.getName().startsWith("air-")) continue;
+            tail(out, prefix + attempt.getName() + "/records.txt",
+                    new File(attempt, "records.txt"), REFUSED_RECORD_TAIL);
         }
     }
 
