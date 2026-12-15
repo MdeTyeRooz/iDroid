@@ -1,0 +1,469 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid Mali Lab <mali-lab@idroid.dev>
+Date: Tue, 15 Dec 2026 20:18:18 +0000
+Subject: [PATCH] Runtime: allow fragment-scoped PassHomeBarriers for Mali
+ vertex-fragment overlap
+
+Pure color/depth attachment render passes (no storage writes, no unbound
+reads/writes, no non-fragment texture reads, no visibility queries, no
+YCbCr/stand-in/resolve copies) now emit fragment-scoped layout transitions
+at PassHomeBarriers (dst = FRAGMENT_SHADER | EARLY/LATE_FRAGMENT_TESTS |
+COLOR_ATTACHMENT_OUTPUT) instead of ALL_COMMANDS.
+
+This eliminates the Vertex/Tiler slot drain on tile-based GPUs like ARM
+Mali-G68 across consecutive CoreAnimation/Liquid Glass render passes (20-38
+passes per frame), while automatically preserving full ALL_COMMANDS
+ordering before any subsequent compute encoder, blit, segment end, or draw
+that reads a non-fragment texture or writes memory.
+---
+ crates/metal2vulkan-runtime/src/command.rs    |  22 ++++
+ crates/metal2vulkan-runtime/src/pass.rs       |  82 +++++++++++-
+ .../src/render_encoder.rs                     | 119 ++++++++++++++++--
+ 3 files changed, 204 insertions(+), 19 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 2c4c1dd47c82a60f896aa1c5418470b29ef23b98..d5d3ad5658bf04cfce74bca52505601fe4dce166 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -328,6 +328,11 @@ pub(crate) struct Building {
+     /// `current()` or `owe()` call so the next render pass can skip a duplicate `ALL_COMMANDS`
+     /// memory barrier and emit only narrowed attachment layout transitions.
+     clean_after_barrier: bool,
++    /// True immediately after a pure attachment render pass emitted a fragment-scoped
++    /// `PassHomeBarriers` (`-> FRAGMENT_SHADER | EARLY/LATE_FRAGMENT_TESTS | COLOR_ATTACHMENT_OUTPUT`)
++    /// without stalling `VERTEX_SHADER`. Also marks `owe_pass()` so any non-render-pass command
++    /// (compute, blit, etc.) automatically emits a full `-> ALL_COMMANDS` barrier first.
++    fragment_ordered: bool,
+     /// A dispatch wrote since the last barrier that reached indirect argument reads: a barrier
+     /// between dispatches leaves them out unless the dispatch after it is indirect, so an
+     /// indirect dispatch after such a write needs one that reaches them.
+@@ -686,6 +691,7 @@ impl CommandBuffer {
+                         owed: None,
+                         owed_all: false,
+                         clean_after_barrier: false,
++                        fragment_ordered: false,
+                         args_unordered: false,
+                         bound: None,
+                         views: crate::bound::Held::default(),
+@@ -1682,6 +1688,7 @@ impl Building {
+     /// in a new segment.
+     fn current(&mut self) -> Result<vk::CommandBuffer, Error> {
+         self.clean_after_barrier = false;
++        self.fragment_ordered = false;
+         if !self.last().signals.is_empty() {
+             self.split()?;
+         }
+@@ -1838,6 +1845,7 @@ impl Building {
+     /// command depends on.
+     pub(crate) fn owe(&mut self, cause: Owed) {
+         self.clean_after_barrier = false;
++        self.fragment_ordered = false;
+         self.owed = Some(self.owed.map_or(cause, |owed| owed.min(cause)));
+     }
+ 
+@@ -1852,6 +1860,20 @@ impl Building {
+         std::mem::replace(&mut self.clean_after_barrier, false)
+     }
+ 
++    /// Records that the preceding render pass wrote only color/depth attachments and moved them
++    /// home with a fragment-scoped barrier (`-> FRAGMENT_SHADER | attachment stages`, no
++    /// `VERTEX_SHADER` stall). Also calls [`Self::owe_pass`] so any following non-render-pass
++    /// command (compute, blit, etc.) pays a full `-> ALL_COMMANDS` barrier automatically.
++    pub(crate) fn mark_fragment_ordered(&mut self) {
++        self.owe_pass();
++        self.fragment_ordered = true;
++    }
++
++    /// Consumes and returns [`Self::fragment_ordered`].
++    pub(crate) fn take_fragment_ordered(&mut self) -> bool {
++        std::mem::replace(&mut self.fragment_ordered, false)
++    }
++
+     /// A render pass ended with no attachment to move home: the barrier that orders it before
+     /// later commands is owed, recorded first by the segment's next command, reaching every later
+     /// command, or paid by the segment's end barrier where none follows. A command buffer that
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index 17d7fbeaf39c98a19ec08cec00f687f62efc57be..8d0cf20e5ce545dee66141871fb1d150109cab17 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -659,9 +659,10 @@ impl Resolve {
+         old: vk::ImageLayout,
+         new: vk::ImageLayout,
+         clean: bool,
++        frag_ordered: bool,
+     ) -> vk::ImageMemoryBarrier2<'static> {
+         let a = &self.attachment;
+-        enter_layout_barrier(a.image, range(a), old, new, clean)
++        enter_layout_barrier(a.image, range(a), old, new, clean, frag_ordered)
+     }
+ 
+     /// Narrowed barrier moving this resolve target out of a render pass (`src` limited to
+@@ -674,6 +675,18 @@ impl Resolve {
+         let a = &self.attachment;
+         leave_layout_barrier(a.image, range(a), old, new)
+     }
++
++    /// Fragment-scoped barrier moving this resolve target out of a pure attachment render pass
++    /// (`dst` limited to fragment/attachment stages so tiled GPUs overlap the next pass's vertex
++    /// work with this pass's fragment shading).
++    pub(crate) fn leave_barrier_fragment(
++        &self,
++        old: vk::ImageLayout,
++        new: vk::ImageLayout,
++    ) -> vk::ImageMemoryBarrier2<'static> {
++        let a = &self.attachment;
++        leave_layout_barrier_fragment(a.image, range(a), old, new)
++    }
+ }
+ 
+ /// The level and layers of `a`, every aspect, as a barrier names them (a 3D image's as
+@@ -905,9 +918,10 @@ impl Target {
+         old: vk::ImageLayout,
+         new: vk::ImageLayout,
+         clean: bool,
++        frag_ordered: bool,
+     ) -> vk::ImageMemoryBarrier2<'static> {
+         let a = &self.attachment;
+-        enter_layout_barrier(a.image, self.range(), old, new, clean)
++        enter_layout_barrier(a.image, self.range(), old, new, clean, frag_ordered)
+     }
+ 
+     /// Narrowed barrier moving this attachment out of a render pass (`src` limited to attachment
+@@ -921,6 +935,18 @@ impl Target {
+         leave_layout_barrier(a.image, self.range(), old, new)
+     }
+ 
++    /// Fragment-scoped barrier moving this attachment out of a pure attachment render pass
++    /// (`dst` limited to fragment/attachment stages so tiled GPUs overlap the next pass's vertex
++    /// work with this pass's fragment shading).
++    pub(crate) fn leave_barrier_fragment(
++        &self,
++        old: vk::ImageLayout,
++        new: vk::ImageLayout,
++    ) -> vk::ImageMemoryBarrier2<'static> {
++        let a = &self.attachment;
++        leave_layout_barrier_fragment(a.image, self.range(), old, new)
++    }
++
+     /// Its level and layers, every aspect.
+     pub(crate) fn range(&self) -> vk::ImageSubresourceRange {
+         range(&self.attachment)
+@@ -959,21 +985,33 @@ fn attachment_stage_access(
+     (stage, access)
+ }
+ 
++fn fragment_attachment_stages() -> vk::PipelineStageFlags2 {
++    vk::PipelineStageFlags2::FRAGMENT_SHADER
++        | vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
++        | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS
++        | vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT
++}
++
+ /// Narrowed layout transition entering a render pass: `dst` blocks only attachment stages (never
+-/// vertex/tiler), and when `clean` (prior `-> ALL_COMMANDS` barrier already made earlier writes
+-/// available and visible) `src_stage` chains cleanly to that barrier via `dst_stage` with
+-/// `src_access = NONE` so the layout transition stays execution-ordered without flushing caches
+-/// or stalling vertex shading.
++/// vertex/tiler). When `clean` (prior `-> ALL_COMMANDS` barrier already made earlier writes
++/// available and visible), `src_stage` chains via `dst_stage` with `src_access = NONE`. When
++/// `frag_ordered` (immediately preceding pure attachment pass ended with a fragment-scoped
++/// barrier), `src_stage` chains to `FRAGMENT_SHADER | EARLY/LATE_FRAGMENT_TESTS |
++/// COLOR_ATTACHMENT_OUTPUT` with `src_access = NONE` so WAR hazards against prior fragment
++/// reads and prior layout transitions stay ordered without stalling vertex shading.
+ pub(crate) fn enter_layout_barrier(
+     image: vk::Image,
+     range: vk::ImageSubresourceRange,
+     old: vk::ImageLayout,
+     new: vk::ImageLayout,
+     clean: bool,
++    frag_ordered: bool,
+ ) -> vk::ImageMemoryBarrier2<'static> {
+     let (dst_stage, dst_access) = attachment_stage_access(range.aspect_mask, false);
+     let (src_stage, src_access) = if clean {
+         (dst_stage, vk::AccessFlags2::NONE)
++    } else if frag_ordered {
++        (fragment_attachment_stages(), vk::AccessFlags2::NONE)
+     } else {
+         (
+             vk::PipelineStageFlags2::ALL_COMMANDS,
+@@ -993,6 +1031,38 @@ pub(crate) fn enter_layout_barrier(
+         .subresource_range(range)
+ }
+ 
++/// Fragment-scoped layout transition leaving a pure color/depth attachment render pass: `src` is
++/// limited to the attachment write stages and `dst` is limited to fragment & attachment stages
++/// (excluding `VERTEX_SHADER` / `VERTEX_INPUT` / `DRAW_INDIRECT`), enabling ARM Mali and other
++/// tile-based GPUs to overlap the next render pass's vertex/tiler stage with this pass's fragment
++/// shading. Any subsequent compute, blit, or non-fragment consumer pays a full `ALL_COMMANDS`
++/// barrier via `Building::mark_fragment_ordered` / `RenderCommandEncoder::ordered`.
++pub(crate) fn leave_layout_barrier_fragment(
++    image: vk::Image,
++    range: vk::ImageSubresourceRange,
++    old: vk::ImageLayout,
++    new: vk::ImageLayout,
++) -> vk::ImageMemoryBarrier2<'static> {
++    let (src_stage, src_access) = attachment_stage_access(range.aspect_mask, true);
++    let dst_access = vk::AccessFlags2::SHADER_READ
++        | vk::AccessFlags2::INPUT_ATTACHMENT_READ
++        | vk::AccessFlags2::COLOR_ATTACHMENT_READ
++        | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE
++        | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
++        | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE;
++    vk::ImageMemoryBarrier2::default()
++        .src_stage_mask(src_stage)
++        .src_access_mask(src_access)
++        .dst_stage_mask(fragment_attachment_stages())
++        .dst_access_mask(dst_access)
++        .old_layout(old)
++        .new_layout(new)
++        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
++        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
++        .image(image)
++        .subresource_range(range)
++}
++
+ /// Narrowed layout transition leaving a render pass: `src` is limited to the attachment write
+ /// stages while `dst` remains `ALL_COMMANDS` so every later consumer sees the final layout.
+ pub(crate) fn leave_layout_barrier(
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 76d4825f7404169e97e3bcfeac15ae400fe682fe..91fc51c68705b899a8aabf6d19498633af80603a 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1033,6 +1033,14 @@ pub struct RenderCommandEncoder {
+     results: Results,
+     /// A draw since the rendering began wrote memory: a memory barrier ends the rendering.
+     wrote: bool,
++    /// Any draw in this render pass wrote memory, used unbound reads/writes, executed indirect
++    /// command buffers, or read a texture in a non-fragment stage: disables fragment-scoped
++    /// `PassHomeBarriers` at pass end.
++    non_fragment_touch: bool,
++    /// The immediately preceding render pass ended with a fragment-scoped `PassHomeBarriers`
++    /// (`dst = FRAGMENT_SHADER | attachment stages`), so a draw in this pass that reads a texture
++    /// in a non-fragment stage or writes memory must flush `ALL_COMMANDS` once first.
++    vertex_needs_fragment_barrier: bool,
+     /// A draw since the encoder last ordered its draws rendered.
+     drew: bool,
+     /// A draw of the pass recorded: what the pass cleared may hold more than its clear colour.
+@@ -1124,6 +1132,7 @@ impl CommandBuffer {
+                 deferred,
+                 visibility,
+                 can_upgrade_own_inputs,
++                frag_ordered,
+             }) => {
+                 let [width, height] = pass.area;
+                 let begun = deferred.is_some();
+@@ -1182,6 +1191,8 @@ impl CommandBuffer {
+                         descriptor.visibility_result_type == VisibilityResultType::Accumulate,
+                     ),
+                     wrote: false,
++                    non_fragment_touch: false,
++                    vertex_needs_fragment_barrier: frag_ordered,
+                     drew: false,
+                     pass_drew: false,
+                     begun,
+@@ -1226,6 +1237,7 @@ struct Recording {
+     deferred: Option<Deferred>,
+     visibility: Option<Lent<Buffer>>,
+     can_upgrade_own_inputs: bool,
++    frag_ordered: bool,
+ }
+ 
+ /// How the begin of a pass of Vulkan render area `reach` reaches its attachment `t`
+@@ -1382,7 +1394,15 @@ fn begin(
+         })
+     };
+     building.overs_before_pass(overs_before(), whole)?;
+-    let clean = building.opens_command_buffer() || building.take_clean_after_barrier();
++    let opens = building.opens_command_buffer();
++    let clean = opens || building.take_clean_after_barrier();
++    let has_stand_ins = pass.stand_ins().next().is_some();
++    let frag_ordered = !opens
++        && !clean
++        && !planes_in
++        && !wider_clear
++        && !has_stand_ins
++        && building.take_fragment_ordered();
+     let command = building.ordered_command()?;
+     // Set 2, which the load reads, bound before anything is marked or moved: nothing after fails.
+     if planes_in {
+@@ -1437,14 +1457,14 @@ fn begin(
+             } else {
+                 t.attachment.home
+             };
+-            t.enter_barrier(old, t.layout, clean)
++            t.enter_barrier(old, t.layout, clean, frag_ordered)
+         })
+         .collect();
+     if pass.resolving {
+         away.extend(
+             (pass.resolves())
+                 .filter(|r| r.moves())
+-                .map(|r| r.enter_barrier(r.from(), r.layout, clean)),
++                .map(|r| r.enter_barrier(r.from(), r.layout, clean, frag_ordered)),
+         );
+     }
+     // Each marked plane's stand-in (`crate::pass::StandIn`) moves from undefined: to the transfer
+@@ -1459,19 +1479,42 @@ fn begin(
+         s.barrier(vk::ImageLayout::UNDEFINED, to)
+     }));
+     let device = &core.device;
+-    // When `clean` is true (either this pass opens a new segment after a prior segment's end
+-    // barrier, or the immediately preceding pass just ended with `PassHomeBarriers`), all earlier
+-    // GPU work is already ordered before every later command: skip the duplicate `ALL_COMMANDS`
+-    // memory barrier and emit only the narrowed attachment layout transitions if any.
+-    if clean {
+-        if !away.is_empty() {
++    // When `clean` is true (new segment or immediately preceding full `PassHomeBarriers`), or
++    // `frag_ordered` is true (immediately preceding pure attachment pass ended with a
++    // fragment-scoped `PassHomeBarriers`), skip the `ALL_COMMANDS` memory barrier and emit only
++    // the narrowed attachment layout transitions if any. If `frag_ordered` and any attachment
++    // stays in place without moving in `away` (e.g. a `GENERAL` attachment), include an
++    // execution-only fragment -> attachment barrier so WAR hazards against the prior pass's
++    // fragment reads stay ordered without flushing caches or stalling vertex shading.
++    if clean || frag_ordered {
++        let stationary = frag_ordered
++            && (pass.targets().any(|t| !t.moves())
++                || (pass.resolving && pass.resolves().any(|r| !r.moves())));
++        let war_guard = [vk::MemoryBarrier2::default()
++            .src_stage_mask(
++                vk::PipelineStageFlags2::FRAGMENT_SHADER
++                    | vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
++                    | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS
++                    | vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
++            )
++            .src_access_mask(vk::AccessFlags2::NONE)
++            .dst_stage_mask(
++                vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
++                    | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS
++                    | vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
++            )
++            .dst_access_mask(vk::AccessFlags2::NONE)];
++        let mem = if stationary { &war_guard[..] } else { &[] };
++        if !away.is_empty() || !mem.is_empty() {
+             // SAFETY: the command buffer records outside any render pass and keeps each
+             // attachment's texture until it retires; each attachment is in its home layout
+             // between commands, which the barrier moves to the layout the pass names.
+             unsafe {
+                 device.cmd_pipeline_barrier2(
+                     command,
+-                    &vk::DependencyInfo::default().image_memory_barriers(&away),
++                    &vk::DependencyInfo::default()
++                        .memory_barriers(mem)
++                        .image_memory_barriers(&away),
+                 );
+             }
+             building.count(Metric::PassStartBarriers);
+@@ -1581,6 +1624,7 @@ fn begin(
+             deferred: Some(Deferred::MayDiscard),
+             visibility,
+             can_upgrade_own_inputs: false,
++            frag_ordered,
+         });
+     }
+     Ok(Recording {
+@@ -1589,6 +1633,7 @@ fn begin(
+         deferred: None,
+         visibility,
+         can_upgrade_own_inputs,
++        frag_ordered,
+     })
+ }
+ 
+@@ -4673,6 +4718,11 @@ impl RenderCommandEncoder {
+             || factors.is_some_and(|(buffer, _)| buffer.managed_overs().is_some())
+             || (patch_buffers.iter().flatten()).any(|buffer| buffer.managed_overs().is_some())
+             || overs;
++        let non_fragment = writes_memory
++            || draws.reads_unbound
++            || draws.writes_unbound
++            || commands
++            || draws.textures.iter().any(|&(table, _, _)| table != FRAGMENT);
+         self.draw_aliases()?;
+         match each {
+             true => {
+@@ -4685,6 +4735,13 @@ impl RenderCommandEncoder {
+                 self.overs_after(commands);
+             }
+         }
++        if non_fragment {
++            self.non_fragment_touch = true;
++            if self.vertex_needs_fragment_barrier {
++                self.vertex_needs_fragment_barrier = false;
++                self.ordered()?;
++            }
++        }
+         // The first input-attachment barrier belongs to the subpass, after the load.
+         self.rendering()?;
+         if self.in_place.reads() || (inputs && in_place_colors) {
+@@ -6366,9 +6423,22 @@ impl RenderCommandEncoder {
+             .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+         let looped = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
+         let moved = &self.moved;
++        let pure_fragment_pass = !self.non_fragment_touch
++            && !self.wrote
++            && self.results.is_empty()
++            && moved.is_empty()
++            && !self.pass.stand_ins().any(|s| s.copy_out)
++            && !self.pass.targets().any(|t| t.ycbcr.is_some())
++            && !(self.pass.resolving && self.pass.resolves().any(|r| r.copy.is_some()));
+         let mut back: Vec<vk::ImageMemoryBarrier2> = (self.pass.targets())
+             .filter(|t| t.moves() && !moved.iter().any(|m| m.hazard == t.texture.hazard_id()))
+-            .map(|t| t.leave_barrier(t.layout, t.attachment.home))
++            .map(|t| {
++                if pure_fragment_pass {
++                    t.leave_barrier_fragment(t.layout, t.attachment.home)
++                } else {
++                    t.leave_barrier(t.layout, t.attachment.home)
++                }
++            })
+             .chain(
+                 moved
+                     .iter()
+@@ -6379,7 +6449,13 @@ impl RenderCommandEncoder {
+             back.extend(
+                 (self.pass.resolves())
+                     .filter(|r| r.moves())
+-                    .map(|r| r.leave_barrier(r.layout, r.attachment.home)),
++                    .map(|r| {
++                        if pure_fragment_pass {
++                            r.leave_barrier_fragment(r.layout, r.attachment.home)
++                        } else {
++                            r.leave_barrier(r.layout, r.attachment.home)
++                        }
++                    }),
+             );
+         }
+         // Each stand-in the pass stores from moves to the transfer source layout, for its copy
+@@ -6415,6 +6491,19 @@ impl RenderCommandEncoder {
+             // Nothing moves home: the barrier that orders the pass before later commands is the
+             // segment's next command's, or its end's.
+             building.owe_pass();
++        } else if pure_fragment_pass {
++            // Pure color/depth attachment pass: emit only the fragment-scoped attachment layout
++            // transitions (no `ALL_COMMANDS` / `VERTEX_SHADER` stall) so tiled GPUs like ARM Mali
++            // overlap the next render pass's vertex/tiler slot with this pass's fragment shading.
++            // SAFETY: the command buffer records outside any rendering; each attachment the
++            // barrier moves is in the layout the pass rendered it in.
++            unsafe {
++                device.cmd_pipeline_barrier2(
++                    self.command,
++                    &vk::DependencyInfo::default().image_memory_barriers(&back),
++                );
++            }
++            building.count(Metric::PassHomeBarriers);
+         } else {
+             // SAFETY: the command buffer records outside any rendering; each attachment the
+             // barrier moves is in the layout the pass rendered it in.
+@@ -6574,7 +6663,11 @@ impl RenderCommandEncoder {
+             }
+         }
+         if !back.is_empty() && building.owed().is_none() {
+-            building.mark_clean_after_barrier();
++            if pure_fragment_pass {
++                building.mark_fragment_ordered();
++            } else {
++                building.mark_clean_after_barrier();
++            }
+         }
+         self.command_buffer.close_encoder(building);
+     }
