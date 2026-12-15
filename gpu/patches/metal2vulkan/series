@@ -45,7 +45,3 @@ Runtime-expose-writable-vertex-fragment-buffer-slot-.patch
 Allow-unordered-in-place-shader-blends-on-RGB10A8_2P.patch
 A-nearest-pixel-sampler-s-run-time-offset-moves-its-.patch
 A-declared-heap-that-no-command-reaches-by-address-i.patch
-Runtime-name-the-pipelines-a-traced-pass-binds-and-k.patch
-Translator-a-two-plane-sample-takes-Metal-s-nearest-.patch
-Translator-a-slot-s-extended-range-decode-runs-only-.patch
-Translator-a-slot-s-extended-range-decode-is-made-in.patch
