@@ -400,8 +400,9 @@ the full root-cause breakdown, standalone Vulkan reproducer table, compatibility
 invariants, and performance analysis.
 
 On devices without rasterization ordering, eligible single-sample triangle-list
-draws that use `[[color(n)]]` restart the render pass once before the first
-triangle. An in-pass barrier lets in-place reads see earlier triangles' writes.
+draws that use `[[color(n)]]`, or whose extended-range blend is computed in the
+shader, restart the render pass once before the first triangle. An in-pass barrier
+lets in-place reads see earlier triangles' writes.
 The restart is left out where the draw before, in the same rendering instance,
 was itself such a split draw: the in-pass barrier orders it as it orders the
 split's own triangles. On an Adreno 750 this removed 40 to 50% of the restarts
