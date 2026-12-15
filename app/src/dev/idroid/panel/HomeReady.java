@@ -37,13 +37,20 @@ final class HomeReady {
     private final File home;
     private final PanelView panel;
     private final GuestShare share;
+    private final Runnable onHomeReady;
     private FileObserver observer;
+    private long lastNotifiedStamp = -1L;
 
     HomeReady(Context c, PanelView panel, GuestShare share) {
+        this(c, panel, share, null);
+    }
+
+    HomeReady(Context c, PanelView panel, GuestShare share, Runnable onHomeReady) {
         this.dir = dir(c);
         this.home = Kernel.home(c);
         this.panel = panel;
         this.share = share;
+        this.onHomeReady = onHomeReady;
     }
 
     /** Tells the panel now, and when the file comes. */
@@ -71,10 +78,17 @@ final class HomeReady {
         if (observer == null) return;
         File f = new File(dir, NAME);
         boolean ready = f.exists();
-        panel.onReady(ready, ready ? f.lastModified() : 0L);
+        long stamp = ready ? f.lastModified() : 0L;
+        panel.onReady(ready, stamp);
         if (ready) {
             Gpu.fullLanded(home);  // a full-GPU trial that lands is kept
             share.start();
+            if (stamp != lastNotifiedStamp) {
+                lastNotifiedStamp = stamp;
+                if (onHomeReady != null) onHomeReady.run();
+            }
+        } else {
+            lastNotifiedStamp = -1L;
         }
     }
 }

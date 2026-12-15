@@ -4,19 +4,21 @@
 #
 #   * The Mac-made parts (camera provider, speaker driver, IPA installer, DNS bridge, location
 #     daemon and the Metal bundles) are taken from tiann/iDroid's own build of the same sources
-#     — the `ios` artifact of upstream run 49282947744 (commit 73f15079) — instead of a Mac run
-#     of ours. A guard under "iOS parts (kept)" fails the run loudly if the files those parts are
-#     built from ever differ from 73f15079's, so a stale artifact can never slip into an APK.
-#     The parts are then kept in this repository's own cache (key: the same sources' hash), so
-#     later builds need neither the network nor that artifact, which expires after a day.
+#     — the `ios` artifact of upstream run 49484410234 (commit cad26ed8) — instead of a Mac run
+#     of ours. A guard under "iOS parts (from upstream's build of the same sources)" fails the
+#     run loudly if the files those parts are built from ever differ from cad26ed8's, so a stale
+#     artifact can never slip into an APK. The parts are then kept in this repository's own
+#     cache (key: the same sources' hash), so later builds need neither the network nor that
+#     artifact, which expires after a day.
 #
-#   * The signing key is not a secret and not a key made per run: it is kept in the cache under
-#     `android-signing-key-v1` (path build/debug.keystore), the same key every build, so every
-#     build installs over the last one. If the cache entry ages out (some idle days) one more
-#     fresh key is made and kept again — and then that build is a reinstall, once.
+#   * The signing key is kept in the cache under `android-signing-key-v2` (path
+#     build/debug.keystore), the exact same key every build, so every build installs over the
+#     last one. The build refuses to run if the cached key is missing rather than generating a
+#     mismatched certificate.
 #
 # Everything else is apk.yml's build job as it is: the same toolchains, the same kept GPU
-# working copies and Turnip, the same "every part is in it" check, and the same artifact name.
+# artifacts/working copies and Turnip, the same "every part is in it" check, and the same
+# artifact name.
 name: APK (Mali-G68 lab)
 
 on:
@@ -35,13 +37,13 @@ permissions:
 
 env:
   RVG_COMMITTED_METALLIBS: 1
+  NDK_VERSION: 29.0.14206865
+  XCODE_VERSION: "27.2"
 
 jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 300
-    env:
-      NDK_VERSION: 29.0.14206865
     steps:
       - uses: actions/checkout@v7
         with:
@@ -57,8 +59,8 @@ jobs:
           [ -d "$NDK" ] || yes | "$SDKMANAGER" "ndk;$NDK_VERSION" >/dev/null
           test -d "$NDK"
           echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
-          JAR="$ANDROID_HOME/platforms/android-36/android.jar"
-          [ -f "$JAR" ] || yes | "$SDKMANAGER" "platforms;android-36" >/dev/null
+          JAR="$ANDROID_HOME/platforms/android-37.0/android.jar"
+          [ -f "$JAR" ] || yes | "$SDKMANAGER" "platforms;android-37.0" >/dev/null
           test -f "$JAR"
           command -v ninja >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q ninja-build; }
 
@@ -67,9 +69,17 @@ jobs:
           go-version-file: tools/fwprep/go.mod
           cache-dependency-path: tools/fwprep/go.sum
 
+      # Kept built GPU library, compile helper and headers (build/gpu/dist): matches apk.yml.
+      - uses: actions/cache/restore@v6
+        id: gpu-dist
+        with:
+          path: build/gpu/dist
+          key: gpu-dist-${{ env.NDK_VERSION }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/patches/metal2vulkan/**', 'gpu/env.sh', 'scripts/build-gpu.sh') }}
+
       # The same kept-working-copies scheme as apk.yml (which see for the why).
       - uses: actions/cache/restore@v6
         id: gpu
+        if: steps.gpu-dist.outputs.cache-hit != 'true'
         with:
           path: |
             ~/.cargo/registry
@@ -79,20 +89,19 @@ jobs:
           key: gpu-linux-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/patches/metal2vulkan/**') }}
           restore-keys: gpu-linux-
 
-      - uses: actions/cache@v6
+      - uses: actions/cache/restore@v6
         id: driver
         with:
           path: build/gpu/driver
-          key: driver-${{ hashFiles('gpu/sources.lock', 'gpu/patches/mesa/**', 'scripts/build-gpu.sh', 'scripts/source-terms.py', 'gpu/host/vulkan_shim.*', 'gpu/host/vulkan_adapt*', 'gpu/env.sh', '.github/workflows/apk.yml') }}
+          key: driver-${{ env.NDK_VERSION }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/mesa/**', 'scripts/build-gpu.sh', 'scripts/source-terms.py', 'gpu/host/vulkan_shim.*', 'gpu/host/vulkan_adapt*', 'gpu/env.sh') }}
 
       - name: GPU sources
-        env:
-          SOURCES: ${{ steps.driver.outputs.cache-hit == 'true' && 'reims-vgpu metal2vulkan' || '' }}
+        if: steps.gpu-dist.outputs.cache-hit != 'true'
         run: |
           IDX=work/src/reims-vgpu/.git/index
           WAS=$(git -C work/src/reims-vgpu rev-parse -q --verify HEAD 2>/dev/null || true)
           if [ -f $IDX ]; then touch -r $IDX "$RUNNER_TEMP/index-time"; fi
-          if scripts/gpu-sources.sh $SOURCES; then
+          if scripts/gpu-sources.sh reims-vgpu metal2vulkan; then
             if [ -f "$RUNNER_TEMP/index-time" ] && [ "$(git -C work/src/reims-vgpu rev-parse HEAD)" = "$WAS" ]; then
               touch -r "$RUNNER_TEMP/index-time" $IDX
             fi
@@ -102,7 +111,7 @@ jobs:
               git -C $d log --oneline -30 | cat || true
             done
             find work/src/reims-vgpu work/src/metal2vulkan -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} +
-            scripts/gpu-sources.sh $SOURCES
+            scripts/gpu-sources.sh reims-vgpu metal2vulkan
           fi
           cd work/src/reims-vgpu
           rustup toolchain install   # the one its rust-toolchain.toml names
@@ -112,8 +121,6 @@ jobs:
         run: scripts/build.sh
 
       # The key that every build signs with (build-apk.sh takes build/debug.keystore as it is).
-      # Migrated from android-signing-key-v1 to v2 so this branch owns its own cached copy of the
-      # exact same signing key without generating a mismatched certificate.
       - uses: actions/cache/restore@v6
         id: keystore
         with:
@@ -135,7 +142,7 @@ jobs:
           key: android-signing-key-v2
 
       # The ios parts: from this repository's cache where they are kept, else tiann/iDroid's own
-      # build of the same sources (the ios artifact of upstream run 49282947744), kept here after.
+      # build of the same sources (the ios artifact of upstream run 49484410234), kept here after.
       # The key is the hash of everything those parts are made from, as apk.yml's ios-kept has it.
       - name: iOS parts key
         id: ioskey
@@ -143,42 +150,36 @@ jobs:
           INPUTS=$(git ls-files -s -- guest site/idroid-logo.svg scripts/build-camera.sh \
             scripts/build-audio.sh scripts/build-installer.sh scripts/build-dns.sh \
             scripts/build-location.sh \
-            scripts/build-gpu.sh gpu/env.sh gpu/sources.lock gpu/patches/reims-vgpu gpu/bundle \
-            .github/workflows/apk.yml)
+            scripts/build-gpu.sh gpu/env.sh gpu/sources.lock gpu/patches/reims-vgpu gpu/bundle)
           [ -n "$INPUTS" ]
-          HASH=$(echo "$INPUTS" | sha256sum | cut -d' ' -f1)
-          echo "key=ios-v2-$HASH" >> "$GITHUB_OUTPUT"
-          echo "fallback=ios-$HASH" >> "$GITHUB_OUTPUT"
+          HASH=$(printf '%s\n' "$INPUTS" | sha256sum | cut -d' ' -f1)
+          echo "key=ios-xcode-${XCODE_VERSION}-$HASH" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v6
         id: kept
         with:
           path: build/ios
           key: ${{ steps.ioskey.outputs.key }}
-          restore-keys: |
-            ${{ steps.ioskey.outputs.fallback }}
       - name: iOS parts (from upstream's build of the same sources)
         if: steps.kept.outputs.cache-hit != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [ -f build/ios/ios.tar ]; then
-            echo "Restored build/ios/ios.tar from fallback cache (${{ steps.kept.outputs.cache-matched-key }})"
-            exit 0
-          fi
           # Fail loudly rather than ship stale parts: the files these are built from must be
-          # 73f15079's (upstream run 49282947744) exactly.
-          if ! git diff --quiet 73f1507 HEAD -- guest gpu/bundle gpu/patches/reims-vgpu \
-              gpu/sources.lock gpu/env.sh scripts/build-camera.sh scripts/build-audio.sh \
-              scripts/build-installer.sh scripts/build-dns.sh scripts/build-location.sh; then
-            echo "::error::the ios inputs changed since 73f1507 (upstream run 49282947744):" \
+          # cad26ed8's (upstream run 49484410234) exactly.
+          if ! git diff --quiet cad26ed8 HEAD -- guest site/idroid-logo.svg gpu/bundle \
+              gpu/patches/reims-vgpu gpu/sources.lock gpu/env.sh scripts/build-camera.sh \
+              scripts/build-audio.sh scripts/build-installer.sh scripts/build-dns.sh \
+              scripts/build-location.sh scripts/build-gpu.sh; then
+            echo "::error::the ios inputs changed since cad26ed8 (upstream run 49484410234):" \
               "a Mac build of the new sources is needed before this APK can be built"
-            git diff --stat 73f1507 HEAD -- guest gpu/bundle gpu/patches/reims-vgpu \
-              gpu/sources.lock gpu/env.sh scripts/build-camera.sh scripts/build-audio.sh \
-              scripts/build-installer.sh scripts/build-dns.sh scripts/build-location.sh
+            git diff --stat cad26ed8 HEAD -- guest site/idroid-logo.svg gpu/bundle \
+              gpu/patches/reims-vgpu gpu/sources.lock gpu/env.sh scripts/build-camera.sh \
+              scripts/build-audio.sh scripts/build-installer.sh scripts/build-dns.sh \
+              scripts/build-location.sh scripts/build-gpu.sh
             exit 1
           fi
           mkdir -p build/ios
-          gh run download 49282947744 -R tiann/iDroid -n ios -D build/ios
+          gh run download 49484410234 -R tiann/iDroid -n ios -D build/ios
           test -f build/ios/ios.tar
       - uses: actions/cache/save@v6
         if: steps.kept.outputs.cache-hit != 'true'
@@ -190,10 +191,19 @@ jobs:
           tar -xf build/ios/ios.tar -C build
           tar -tf build/ios/ios.tar | cut -d/ -f1-3 | sort -u
 
-      - name: GPU library and host
-        run: scripts/build-gpu.sh lib host
+      - name: GPU library
+        if: steps.gpu-dist.outputs.cache-hit != 'true'
+        run: |
+          scripts/build-gpu.sh lib
+          STRIP=$(echo "$ANDROID_NDK"/toolchains/llvm/prebuilt/*/bin/llvm-strip)
+          "$STRIP" --strip-debug build/gpu/dist/lib/libreims_vgpu.so build/gpu/dist/bin/reims-vgpu-compile
       - uses: actions/cache/save@v6
-        if: steps.gpu.outputs.cache-hit != 'true'
+        if: steps.gpu-dist.outputs.cache-hit != 'true'
+        with:
+          path: build/gpu/dist
+          key: ${{ steps.gpu-dist.outputs.cache-primary-key }}
+      - uses: actions/cache/save@v6
+        if: steps.gpu-dist.outputs.cache-hit != 'true' && steps.gpu.outputs.cache-hit != 'true'
         with:
           path: |
             ~/.cargo/registry
@@ -201,15 +211,23 @@ jobs:
             work/src/reims-vgpu
             work/src/metal2vulkan
           key: ${{ steps.gpu.outputs.cache-primary-key }}
+      - name: GPU host
+        run: scripts/build-gpu.sh host
 
       - name: Turnip and libadrenotools (gpu-host --driver)
         if: steps.driver.outputs.cache-hit != 'true'
         run: |
+          scripts/gpu-sources.sh libadrenotools mesa
           sudo apt-get update -q
           sudo apt-get install -y -q bison flex glslang-tools
           # Ubuntu's Meson is older than the one Mesa's meson.build asks for.
           python3 -m pip install --user --break-system-packages meson mako packaging pyyaml
           PATH="$HOME/.local/bin:$PATH" scripts/build-gpu.sh driver
+      - uses: actions/cache/save@v6
+        if: steps.driver.outputs.cache-hit != 'true'
+        with:
+          path: build/gpu/driver
+          key: ${{ steps.driver.outputs.cache-primary-key }}
 
       # This fork carries no tags, and without one scripts/build-apk.sh's version line says
       # "no git tag", which the check below would read as a missing part. Upstream's tags are
@@ -239,7 +257,7 @@ jobs:
 
       - name: GPU driver selection
         run: |
-          CP="build/apk/classes:$ANDROID_HOME/platforms/android-36/android.jar"
+          CP="build/apk/classes:$ANDROID_HOME/platforms/android-37.0/android.jar"
           mkdir -p build/gpu-tests
           javac --release 8 -Xlint:-options -cp "$CP" -d build/gpu-tests tests/android/GpuDriverTest.java
           java -cp "build/gpu-tests:$CP" dev.idroid.panel.GpuDriverTest

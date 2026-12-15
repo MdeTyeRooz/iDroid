@@ -44,7 +44,37 @@ final class Installer {
     static final String ACTION = "dev.idroid.panel.INSTALL";
     private static final ExecutorService worker = Executors.newSingleThreadExecutor();
 
+    /** The worker's tasks queued or under way (busy). */
+    private static final java.util.concurrent.atomic.AtomicInteger pending = new java.util.concurrent.atomic.AtomicInteger();
+
     private Installer() { }
+
+    /**
+     * `task` on the worker, for the system in `home`: not at all once that system is deleted
+     * (Kernel.deleteSystem, which runs between the worker's tasks), so that nothing makes its
+     * root again.
+     */
+    private static void run(File home, Runnable task) {
+        pending.incrementAndGet();
+        worker.execute(() -> {
+            try {
+                if (new File(home, "root/sbin/launchd").exists()) task.run();
+                else Log.w(TAG, "IPA work for " + home + " dropped: its system is deleted");
+            } finally {
+                pending.decrementAndGet();
+            }
+        });
+    }
+
+    /** Whether an IPA is queued or being unpacked, or other work of the worker's is. */
+    static boolean busy() {
+        return pending.get() > 0;
+    }
+
+    /** `task` on the worker, between its tasks; returns what it returns, once it has run. */
+    static <T> T between(java.util.concurrent.Callable<T> task) throws Exception {
+        return worker.submit(task).get();
+    }
 
     /** The name a content provider gives the file, or null. */
     static String displayName(Context c, Uri u) {
@@ -61,7 +91,7 @@ final class Installer {
         Device device = Device.current(c);
         if (!device.ios()) return;
         File home = device.home(c);
-        worker.execute(() -> {
+        run(home, () -> {
             try { new InstallJobs(home).recover(); }
             catch (IOException e) { Log.w(TAG, "Cannot recover IPA jobs", e); }
         });
@@ -76,7 +106,7 @@ final class Installer {
         if (!device.ios()) return;
         File home = device.home(app);
         ClipData clip = intent.getClipData();
-        worker.execute(() -> {
+        run(home, () -> {
             try {
                 InstallJobs store = new InstallJobs(home);
                 try { store.recover(); }
@@ -148,8 +178,12 @@ final class Installer {
     }
 
     static void manageHelper(Activity activity, Device device) {
+        if (!device.installed(activity)) {  // the Assistant goes into a root: there is none to take it
+            toast(activity, activity.getString(R.string.ipa_no_ios));
+            return;
+        }
         File home = device.home(activity);
-        worker.execute(() -> {
+        run(home, () -> {
             try {
                 File info = helperInfo(home);
                 boolean installed = info != null;
@@ -167,7 +201,7 @@ final class Installer {
                         : (installed ? R.string.helper_remove_confirm : R.string.helper_install_confirm);
                 activity.runOnUiThread(() -> {
                     if (activity.isDestroyed() || activity.isFinishing() || Device.current(activity) != device) return;
-                    android.app.AlertDialog.Builder dialog = new android.app.AlertDialog.Builder(activity, R.style.Idroid_Dialog)
+                    android.app.AlertDialog.Builder dialog = Dialogs.builder(activity)
                             .setTitle(R.string.share_install)
                             .setMessage(message)
                             .setNegativeButton(android.R.string.cancel, null);
@@ -178,7 +212,9 @@ final class Installer {
                         });
                         if (newer) dialog.setNeutralButton(R.string.helper_update, (d, i) -> installHelper(activity, device));
                     } else dialog.setPositiveButton(R.string.helper_install, (d, i) -> installHelper(activity, device));
-                    dialog.show();
+                    android.app.AlertDialog shown = dialog.show();
+                    // The installed state's positive action is "remove", which is destructive.
+                    if (installed) Dialogs.danger(shown);
                 });
             } catch (IOException e) {
                 Log.e(TAG, "Cannot inspect assistant", e);
@@ -199,7 +235,7 @@ final class Installer {
 
     private static void installHelper(Context context, Device device) {
         Context c = context.getApplicationContext();
-        worker.execute(() -> {
+        run(device.home(c), () -> {
             File inbox = new InstallJobs(device.home(c)).inbox;
             // Use the IPA worker's staging names so recovery can reclaim interrupted copies.
             // Bundled apps keep the guest's error alerts.
@@ -218,7 +254,7 @@ final class Installer {
     }
 
     static void shared(Context app, InstallJobs store, String key) {
-        worker.execute(() -> {
+        run(store.home, () -> {
             try {
                 File file = store.claimShare(key);
                 if (file == null) return;
@@ -308,6 +344,11 @@ final class Installer {
     static boolean checkNetwork(Context c, Device device) {
         return device.ios() && Device.current(c) == device && device.installed(c)
                 && signal(new File(device.home(c), "quick-actions.fifo"), (byte)'D');
+    }
+
+    static boolean setOrientationLocked(Context c, Device device, boolean locked) {
+        return device.ios() && Device.current(c) == device && device.installed(c)
+                && signal(new File(device.home(c), "quick-actions.fifo"), (byte)(locked ? 'R' : 'r'));
     }
 
     private static boolean signal(File fifo, byte command) {

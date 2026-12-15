@@ -64,6 +64,35 @@ final class Gpu {
         Driver(String id, String label) { this.id = id; this.label = label; }
     }
 
+    enum DriverMode {
+        AUTO(R.string.settings_gpu_driver_auto),
+        TURNIP(R.string.settings_gpu_driver_turnip),
+        SYSTEM(R.string.settings_gpu_driver_system);
+
+        private static final String PREF = "gpu_driver_mode";
+        final int label;
+
+        DriverMode(int label) {
+            this.label = label;
+        }
+
+        static DriverMode current(Context c) {
+            String saved = c.getSharedPreferences("panel", Context.MODE_PRIVATE).getString(PREF, AUTO.name());
+            try { return valueOf(saved); }
+            catch (IllegalArgumentException e) { return AUTO; }
+        }
+
+        void save(Context c) {
+            c.getSharedPreferences("panel", Context.MODE_PRIVATE).edit().putString(PREF, name()).apply();
+        }
+    }
+
+    private static boolean prefersTurnipSoc() {
+        if (android.os.Build.VERSION.SDK_INT < 31) return false;
+        String soc = android.os.Build.SOC_MODEL;
+        return "SM6475".equalsIgnoreCase(soc);
+    }
+
     enum TurnipMode {
         SAFE(R.string.settings_turnip_safe, "TU_DEBUG=noubwc"),
         UBWC_HINT(R.string.settings_turnip_ubwc_hint, "TU_DEBUG=", "FD_DEV_FEATURES=enable_tp_ubwc_flag_hint=1"),
@@ -150,15 +179,18 @@ final class Gpu {
                     // tell whether its Home Screen ever came up.
                     if (device == Device.PHONE && a.probe == Probe.YES && a.small)
                         fullTry(c, home, a.full ? 2 : 1);
-                    if (device == Device.PHONE
-                            && (a.small || a.probe == Probe.SERVICES || a.probe == Probe.APPS)) {
+                    if (device == Device.PHONE || device == Device.PAD) {
                         try {
-                            PosterCache.refresh(new File(home, "root"));
+                            File root = new File(home, "root");
+                            if (device == Device.PHONE && (a.probe == Probe.SERVICES || a.probe == Probe.APPS))
+                                PosterCache.refresh(root);
+                            else PosterCache.refreshEmpty(root);
                         } catch (IOException e) {
                             Log.w(TAG, "cannot refresh wallpaper thumbnails", e);
                         }
                     }
-                    if (a.probe == Probe.SERVICES) return serviceOptions(home, true, enableCamera);
+                    if (a.probe == Probe.SERVICES)
+                        return serviceOptions(home, true, device == Device.PHONE && enableCamera);
                     List<String> o = options(c, home, a.small, enableCamera, a.full);
                     if (a.probe == Probe.APPS) Collections.addAll(o, "--gpu-not", "backboardd");
                     return o;
@@ -197,7 +229,7 @@ final class Gpu {
     /**
      * EXPERIMENTAL: works through an experimental driver (e.g. PanVK on Mali).
      * APPS: for the apps alone, the window server compositing on the CPU.
-     * SERVICES: GPU acceleration for wallpaper and camera services on small-floor phones, the rest drawn on the CPU.
+     * SERVICES: built-in wallpapers (and camera on iPhone) use the GPU, the rest draws on the CPU.
      */
     enum Probe {
         YES, EXPERIMENTAL, APPS, SERVICES, NO_HOST, REFUSED;
@@ -393,6 +425,10 @@ final class Gpu {
         }
         if (shim && device != Device.PHONE)
             order.add(new Attempt(Driver.SYSTEM, true, true, device == Device.MAC ? Probe.YES : Probe.APPS));
+        // Keep the iPad's app-capable attempts first. Without Metal the default
+        // Mercury wallpaper stays black even when the CPU draws the Home Screen.
+        if (device == Device.PAD)
+            order.add(new Attempt(Driver.SYSTEM, true, false, Probe.SERVICES));
         return order;
     }
 
@@ -414,20 +450,27 @@ final class Gpu {
         available.add(Driver.SYSTEM);
         if (hasDriver(c, Driver.TURNIP)) available.add(Driver.TURNIP);
         if (hasDriver(c, Driver.PANVK)) available.add(Driver.PANVK);
-        if (home != null) {
-            String currentStamp = stamp(c);
-            if (available.contains(Driver.TURNIP) && preferTurnip(home, currentStamp, Device.current(c))) {
-                available.remove(Driver.TURNIP);
-                available.add(0, Driver.TURNIP);
-            } else {
-                List<String> saved = Kernel.lines(new File(home, DRIVER));
-                if (saved.size() == 2 && currentStamp.equals(saved.get(1))) {
-                    for (Driver d : available) {
-                        if (d.id.equals(saved.get(0))) {
-                            available.remove(d);
-                            available.add(0, d);
-                            break;
-                        }
+        DriverMode pref = DriverMode.current(c);
+        if (pref == DriverMode.TURNIP && available.contains(Driver.TURNIP)) {
+            available.remove(Driver.TURNIP);
+            available.add(0, Driver.TURNIP);
+            return available;
+        }
+        if (pref == DriverMode.SYSTEM) {
+            return available;
+        }
+        String currentStamp = stamp(c);
+        if (available.contains(Driver.TURNIP) && preferTurnip(home, currentStamp, Device.current(c))) {
+            available.remove(Driver.TURNIP);
+            available.add(0, Driver.TURNIP);
+        } else if (home != null) {
+            List<String> saved = Kernel.lines(new File(home, DRIVER));
+            if (saved.size() == 2 && currentStamp.equals(saved.get(1))) {
+                for (Driver d : available) {
+                    if (d.id.equals(saved.get(0))) {
+                        available.remove(d);
+                        available.add(0, d);
+                        break;
                     }
                 }
             }
@@ -436,11 +479,18 @@ final class Gpu {
     }
 
     static boolean preferTurnip(File home, String stamp, Device device) {
-        List<String> record = Kernel.lines(new File(home, DRIVER));
+        return preferTurnip(home, stamp, device, prefersTurnipSoc());
+    }
+
+    static boolean preferTurnip(File home, String stamp, Device device, boolean preferSoc) {
+        List<String> record = home != null ? Kernel.lines(new File(home, DRIVER))
+                : java.util.Collections.emptyList();
+        if (preferSoc && (record.size() != 2 || !stamp.equals(record.get(1)))) return true;
         if (record.equals(java.util.Arrays.asList("turnip", stamp))) return true;
         // The probe only creates a device. It can still be lost drawing the first
         // login frame. Check the previous boot's first 64 KiB before clearing it.
-        return device == Device.MAC && record.equals(java.util.Arrays.asList("system", stamp))
+        return home != null && device == Device.MAC
+                && record.equals(java.util.Arrays.asList("system", stamp))
                 && says(new File(home, "gpu-host.log"), 0, "(rt-device-lost)");
     }
 
