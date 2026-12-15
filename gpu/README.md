@@ -100,9 +100,10 @@ Where the device's own driver is below the floor and the package carries Turnip
 hooks and `libidroid_vulkan.so`, which `build-apk.sh` packs as native libraries), the host
 is started again with `--driver` on the package's library directory, and Turnip draws:
 the Adreno 740's case ([docs/gpu/adreno-740-turnip.md](../docs/gpu/adreno-740-turnip.md)).
-`files/gpu-driver` keeps which driver the last host took a device with, tried first at
-the next boot while the package and the system are the same (an update of either tries the
-device's own driver first again). The `driver` part needs Meson, Python's mako, packaging and pyyaml, flex,
+`files/gpu-driver` keeps which driver the last host took a device with (and an optional
+third line, `adapt` or `small`, when the winning attempt used a reduced mode after a
+capability refusal), tried first at the next boot while the package and the system are the
+same (an update of either tries the device's own driver at the normal floor first again). The `driver` part needs Meson, Python's mako, packaging and pyyaml, flex,
 bison, glslangValidator and CMake; `TURNIP=FILE` takes a `libvulkan_freedreno.so` built elsewhere,
 with `TURNIP_NOTICES=FILE`, its notices (its Mesa, and the copyright notices and terms of what is
 built into it).
@@ -135,9 +136,10 @@ scripts/gpu-sources.sh reims-vgpu metal2vulkan libadrenotools
 scripts/build-gpu.sh lib bundle host shim
 ```
 
-For a phone, setup and boot try each driver at the normal floor first. If none
-qualifies, the app retries the system driver with `M2V_SMALL_FLOOR=1` and
-`gpu-host --adapt`. On success it passes `--gpu-not backboardd` to ikernel.
+For a phone, setup and boot try each driver at the normal floor first (unless
+`files/gpu-driver` remembers an earlier `adapt` or `small` winner for the current package
+and system build). If none qualifies, the app retries the system driver with
+`M2V_SMALL_FLOOR=1` and `gpu-host --adapt`. On success it passes `--gpu-not backboardd` to ikernel.
 The CPU compositor needs the same standard-gamut PNG snapshots in this mode
 as in services-only mode.
 
