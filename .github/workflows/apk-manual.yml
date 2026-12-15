@@ -112,18 +112,27 @@ jobs:
         run: scripts/build.sh
 
       # The key that every build signs with (build-apk.sh takes build/debug.keystore as it is).
-      - uses: actions/cache@v6
+      # Migrated from android-signing-key-v1 to v2 so this branch owns its own cached copy of the
+      # exact same signing key without generating a mismatched certificate.
+      - uses: actions/cache/restore@v6
         id: keystore
         with:
           path: build/debug.keystore
-          key: android-signing-key-v1
+          key: android-signing-key-v2
+          restore-keys: |
+            android-signing-key-v1
       - name: Signing key
-        if: steps.keystore.outputs.cache-hit != 'true'
         run: |
-          mkdir -p build
-          keytool -genkeypair -keystore build/debug.keystore -storepass android -keypass android -alias debug -keyalg RSA \
-            -keysize 2048 -validity 10000 -dname "CN=iDroid debug" >/dev/null 2>&1
-          test -f build/debug.keystore
+          if [ ! -f build/debug.keystore ]; then
+            echo "::error::cached signing key (android-signing-key-v2 / v1) was not restored; refusing to generate a different key"
+            exit 1
+          fi
+          keytool -list -v -keystore build/debug.keystore -storepass android -alias debug | grep -E 'SHA256:|Valid from:'
+      - uses: actions/cache/save@v6
+        if: steps.keystore.outputs.cache-hit != 'true'
+        with:
+          path: build/debug.keystore
+          key: android-signing-key-v2
 
       # The ios parts: from this repository's cache where they are kept, else tiann/iDroid's own
       # build of the same sources (the ios artifact of upstream run 49282947744), kept here after.
@@ -137,17 +146,25 @@ jobs:
             scripts/build-gpu.sh gpu/env.sh gpu/sources.lock gpu/patches/reims-vgpu gpu/bundle \
             .github/workflows/apk.yml)
           [ -n "$INPUTS" ]
-          echo "key=ios-$(echo "$INPUTS" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          HASH=$(echo "$INPUTS" | sha256sum | cut -d' ' -f1)
+          echo "key=ios-v2-$HASH" >> "$GITHUB_OUTPUT"
+          echo "fallback=ios-$HASH" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v6
         id: kept
         with:
           path: build/ios
           key: ${{ steps.ioskey.outputs.key }}
+          restore-keys: |
+            ${{ steps.ioskey.outputs.fallback }}
       - name: iOS parts (from upstream's build of the same sources)
         if: steps.kept.outputs.cache-hit != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          if [ -f build/ios/ios.tar ]; then
+            echo "Restored build/ios/ios.tar from fallback cache (${{ steps.kept.outputs.cache-matched-key }})"
+            exit 0
+          fi
           # Fail loudly rather than ship stale parts: the files these are built from must be
           # 73f15079's (upstream run 49282947744) exactly.
           if ! git diff --quiet 73f1507 HEAD -- guest gpu/bundle gpu/patches/reims-vgpu \

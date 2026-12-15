@@ -55,8 +55,6 @@ final class Gpu {
     private static final String SHIM = "libidroid_vulkan.so";
     /** Beside the root: the driver the last host that took a device had ("system", "turnip", "panvk"). */
     private static final String DRIVER = "gpu-driver";
-    /** Under `gpu/`: the diagnostics of pipeline refusals, from which only records are shared. */
-    static final String REFUSED_AIR_DIR = "refused-pipelines";
 
     enum Driver {
         SYSTEM("system", "the device's driver"),
@@ -115,9 +113,6 @@ final class Gpu {
             // Inspect the previous boot's log before clearing it (preferTurnip).
             List<Attempt> order = attempts(c, home, device);
             log.delete();
-            File refusals = new File(dir, REFUSED_AIR_DIR);
-            if (!FirmwareInstall.deleteTree(refusals))
-                Log.w(TAG, "cannot clear old GPU refusal diagnostics: " + refusals);
             for (Attempt a : order) {
                 // The frames go to this app's window through the relay the package carries for a
                 // host of another user (the development boot's): for this one it only connects.
@@ -519,8 +514,6 @@ final class Gpu {
         b.environment().put("XDG_CACHE_HOME", new File(dir, ".cache").getPath());
         b.environment().put("MESA_SHADER_CACHE_DIR", mesaCache.getPath());
         b.environment().put("MESA_SHADER_CACHE_MAX_SIZE", "512M");
-        b.environment().put("REIMS_VGPU_REFUSED_AIR_DIR",
-                new File(dir, REFUSED_AIR_DIR).getPath());
         if (small) b.environment().put("M2V_SMALL_FLOOR", "1");
         b.environment().put("TMPDIR", new File(dir, "tmp").getPath());
         return b.start();

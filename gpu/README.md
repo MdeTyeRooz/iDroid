@@ -345,14 +345,6 @@ two-subpass own-inputs `VkRenderPass` on Qualcomm proprietary drivers for single
 passes with ≥ 1 colour attachment to avoid an Adreno FlexRender direct-mode vs. GMEM
 split bug (which also affects `VK_KHR_dynamic_rendering_local_read`).
 
-Where native `ColorAttachmentBlend` is unavailable for an `R32Float`, `RG32Float` or
-`RGBA32Float` target, the same single-sample ordered-input path can implement only the
-exact `One/One/Add` and `One/Zero/Add` equations in the fragment shader. It requires
-rasterization-order attachment access, does not generalize to source-over, `Max`, or
-16-bit float targets, and explicitly evaluates both products in `One/Zero/Add` so a zero
-factor does not silently discard destination NaNs or signed-zero effects. Other blend
-configurations still require native format support.
-
 An uninterrupted colour pass with a stored output can omit the final write-back of
 cleared `Memoryless` scratch colours whose Metal store is `DontCare`. In the render
 pass object path, the first drawing subpass can record into a secondary command buffer.
