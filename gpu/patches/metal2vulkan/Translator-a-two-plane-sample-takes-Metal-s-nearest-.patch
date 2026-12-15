@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Watcharapong Namsaeng <kongwatcharapongemail@gmail.com>
+Date: Mon, 14 Dec 2026 08:55:12 +0700
+Subject: [PATCH] Translator: a two-plane sample takes Metal's nearest texel
+ only where its sampler is nearest
+
+A sample of a texture held as its planes through a sampler whose word
+the function reads computed both forms of Metal's value, the nearest
+texel (a luma fetch, four chroma fetches, integer addressing with
+divides and remainders, and the integer conversion) and the linear
+planes' samples, and selected one by the word's filter. The linear
+samples keep their place, their implicit derivatives in uniform control
+flow; the nearest texel, which takes no derivative, is computed in a
+branch taken only where the word says nearest, which the whole draw
+takes alike. Results are unchanged.
+
+Measured on a Mali-G610 MC6 (driver r54p1): the Home Screen wallpaper
+pass, one draw of a YCBCR8_420_2P IOSurface through a linear sampler,
+went from 8.14 to 4.99 ms of GPU time; texture messages per fragment
+warp fell from 3.72 to 2.75.
+
+SEMANTICS_VERSION 2468 -> 2469: module words change.
+
+Upstream-Status: Pending
+Signed-off-by: Watcharapong Namsaeng <kongwatcharapongemail@gmail.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../metal2vulkan/src/lower/texture/planes.rs  | 20 ++++++++++++++++++-
+ 1 file changed, 19 insertions(+), 1 deletion(-)
+
+diff --git a/crates/metal2vulkan/src/lower/texture/planes.rs b/crates/metal2vulkan/src/lower/texture/planes.rs
+index 9b23747c3bed8296dbd84ce5aa501bdb284d7f0e..458e8a86a7db746926c061491aa61e5af0a86f16 100644
+--- a/crates/metal2vulkan/src/lower/texture/planes.rs
++++ b/crates/metal2vulkan/src/lower/texture/planes.rs
+@@ -1413,7 +1413,25 @@ pub(crate) fn sampled(
+             },
+         )
+     };
+-    either(fb, flags.nearest, 4, nearest, linear)
++    match flags.nearest {
++        // A sampler read in the function: the linear sample is taken where it always was, before
++        // the branch, its implicit derivatives in the function's own control flow, and Metal's
++        // nearest texel only in a branch taken where the word says nearest. A runtime sampler
++        // slot's word is a push field, alike over the draw; an argument buffer's sampler or a
++        // dynamically indexed sampler array's may differ between invocations, so the branch may
++        // diverge there, which is sound: it holds only fetches and integer addressing, no
++        // implicit derivative, and each invocation takes the value its own word selects, as the
++        // select did. A linear sampler runs none of the nearest texel's work.
++        Flag::Read(test) => {
++            let l = linear(fb)?;
++            let near: ArmFn<'_, ()> =
++                Box::new(move |fb, _| Ok(ArmEnd::FallThrough(vec![nearest(fb)?])));
++            let keep: ArmFn<'_, ()> = Box::new(move |_, _| Ok(ArmEnd::FallThrough(vec![l])));
++            let Merged(merged) = fb.if_(&mut (), test, near, Some(keep))?;
++            Ok(merged.first().copied().unwrap_or(l))
++        }
++        Flag::Known(_) => either(fb, flags.nearest, 4, nearest, linear),
++    }
+ }
+ 
+ /// The codes (`u32`s, or a `uvecN` of `n` lanes) of the device's values `v` (`f32`s or a `vecN`):
