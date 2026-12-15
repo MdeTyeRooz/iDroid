@@ -3322,7 +3322,9 @@ class Host {
       struct timespec ts;
       clock_gettime(CLOCK_MONOTONIC, &ts);
       const uint64_t now = static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
-      if (now > since_ns) frame_hint_.report(static_cast<int64_t>(now - since_ns), static_cast<int64_t>(period_ns));
+      if (now > since_ns)
+        frame_hint_.report(static_cast<int64_t>(now - since_ns), static_cast<int64_t>(period_ns),
+                           static_cast<int64_t>(since_ns));
     }
     return kIOReturnSuccess;
   }

@@ -68,6 +68,16 @@ class FrameHint {
   using SetThreads = int (*)(void* session, const pid_t* tids, size_t size);
   using MaxThreads = int (*)(void* manager);
   using NotifyWorkloadIncrease = int (*)(void* session, bool cpu, bool gpu, const char* debug_name);
+  using ReportActual2 = int (*)(void* session, void* work_duration);
+  using WdCreate = void* (*)();
+  using WdRelease = void (*)(void* wd);
+  using WdSetI64 = void (*)(void* wd, int64_t val);
+  using CreateUsingConfig = int (*)(void* manager, void* config, void** session_out);
+  using CfgCreate = void* (*)();
+  using CfgRelease = void (*)(void* config);
+  using CfgSetTids = int (*)(void* config, const pid_t* tids, size_t size);
+  using CfgSetTarget = void (*)(void* config, int64_t target_ns);
+  using CfgSetBool = void (*)(void* config, bool enabled);
 
  public:
   // What a thread is, for the fallback ranking: the window that draws the frame, a core
@@ -113,6 +123,11 @@ class FrameHint {
   // `say` writes a line of the host's log.
   explicit FrameHint(void (*say)(const char* fmt, ...)) : say_(say) { defaults(); }
 
+  ~FrameHint() {
+    if (session_ && seams_.close) seams_.close(session_);
+    if (work_duration_ && wd_release_) wd_release_(work_duration_);
+  }
+
   // A test's: the service and the process as `seams` gives them, with `manager` its own.
   FrameHint(void (*say)(const char* fmt, ...), const Seams& seams, void* manager)
       : say_(say), seams_(seams), manager_(manager) {
@@ -123,7 +138,7 @@ class FrameHint {
   // A frame the window drew, `actual_ns` after the compositor's swap, against a refresh of
   // `period_ns`. Nothing for a time of none, or a frame that took a second or more (a guest
   // that stood still, not a frame).
-  void report(int64_t actual_ns, int64_t period_ns) {
+  void report(int64_t actual_ns, int64_t period_ns, int64_t start_ns = 0) {
     if (actual_ns <= 0 || period_ns <= 0 || actual_ns >= kSecondNs) return;
     std::lock_guard<std::mutex> hold(lock_);
     if (!load()) return;
@@ -140,7 +155,16 @@ class FrameHint {
         seams_.notify_workload_increase(session_, true, true, "idroid-resume");
     }
     last_report_at_ = now;
-    seams_.report(session_, reported_ns);
+    if (work_duration_ && report2_) {
+      const int64_t start_ts = start_ns > 0 ? start_ns : std::max<int64_t>(1, now - actual_ns);
+      wd_set_start_(work_duration_, start_ts);
+      wd_set_total_(work_duration_, reported_ns);
+      wd_set_cpu_(work_duration_, reported_ns);
+      wd_set_gpu_(work_duration_, reported_ns);
+      if (report2_(session_, work_duration_) != 0) seams_.report(session_, reported_ns);
+    } else {
+      seams_.report(session_, reported_ns);
+    }
     note(now, actual_ns);
   }
 
@@ -207,6 +231,43 @@ class FrameHint {
         reinterpret_cast<MaxThreads>(dlsym(lib, "APerformanceHint_getMaxGraphicsPipelineThreadsCount"));
     seams_.notify_workload_increase = reinterpret_cast<NotifyWorkloadIncrease>(
         dlsym(lib, "APerformanceHint_notifyWorkloadIncrease"));
+    // Introduced in API 35: reports GPU work duration alongside CPU/total so vendor GPU DVFS
+    // (such as MediaTek GED/FPSGO on Mali) can boost offscreen Vulkan workloads.
+    auto r2 = reinterpret_cast<ReportActual2>(dlsym(lib, "APerformanceHint_reportActualWorkDuration2"));
+    auto wc = reinterpret_cast<WdCreate>(dlsym(lib, "AWorkDuration_create"));
+    auto wr = reinterpret_cast<WdRelease>(dlsym(lib, "AWorkDuration_release"));
+    auto ws = reinterpret_cast<WdSetI64>(dlsym(lib, "AWorkDuration_setWorkPeriodStartTimestampNanos"));
+    auto wt = reinterpret_cast<WdSetI64>(dlsym(lib, "AWorkDuration_setActualTotalDurationNanos"));
+    auto wcpu = reinterpret_cast<WdSetI64>(dlsym(lib, "AWorkDuration_setActualCpuDurationNanos"));
+    auto wgpu = reinterpret_cast<WdSetI64>(dlsym(lib, "AWorkDuration_setActualGpuDurationNanos"));
+    if (r2 && wc && ws && wt && wcpu && wgpu) {
+      work_duration_ = wc();
+      if (work_duration_) {
+        report2_ = r2;
+        wd_release_ = wr;
+        wd_set_start_ = ws;
+        wd_set_total_ = wt;
+        wd_set_cpu_ = wcpu;
+        wd_set_gpu_ = wgpu;
+        say_("the frame hint: using API 35 reportActualWorkDuration2 (CPU+GPU)");
+      }
+    }
+    // Introduced in API 36: graphics pipeline session config so vendor PowerHAL / GPU DVFS
+    // treats offscreen Vulkan host sessions as graphics pipelines.
+    auto cuc = reinterpret_cast<CreateUsingConfig>(dlsym(lib, "APerformanceHint_createSessionUsingConfig"));
+    auto cc = reinterpret_cast<CfgCreate>(dlsym(lib, "ASessionCreationConfig_create"));
+    auto cr = reinterpret_cast<CfgRelease>(dlsym(lib, "ASessionCreationConfig_release"));
+    auto ct = reinterpret_cast<CfgSetTids>(dlsym(lib, "ASessionCreationConfig_setTids"));
+    auto cd = reinterpret_cast<CfgSetTarget>(dlsym(lib, "ASessionCreationConfig_setTargetWorkDurationNanos"));
+    auto cg = reinterpret_cast<CfgSetBool>(dlsym(lib, "ASessionCreationConfig_setGraphicsPipeline"));
+    if (cuc && cc && cr && ct && cd && cg) {
+      create_using_config_ = cuc;
+      cfg_create_ = cc;
+      cfg_release_ = cr;
+      cfg_set_tids_ = ct;
+      cfg_set_target_ = cd;
+      cfg_set_gfx_ = cg;
+    }
     if (!get_manager || !seams_.create || !seams_.update_target || !seams_.report || !seams_.close) {
       say_("the frame hint: this Android has no performance hints");
       return false;
@@ -285,8 +346,31 @@ class FrameHint {
     if (session_) {
       if (seams_.set_threads(session_, want.data(), count) != 0) return false;
     } else {
-      session_ = seams_.create(manager_, want.data(), count, target_ns_ ? target_ns_ : kSecondNs / 60);
-      if (!session_) return false;
+      const int64_t init_target = target_ns_ ? target_ns_ : kSecondNs / 60;
+      if (create_using_config_ && !gfx_failed_) {
+        void* cfg = cfg_create_();
+        if (cfg) {
+          const int r1 = cfg_set_tids_(cfg, want.data(), count);
+          cfg_set_target_(cfg, init_target);
+          cfg_set_gfx_(cfg, true);
+          void* out = nullptr;
+          const int r4 = (r1 == 0) ? create_using_config_(manager_, cfg, &out) : -1;
+          cfg_release_(cfg);
+          if (r4 == 0 && out) {
+            session_ = out;
+            graphics_pipeline_ = true;
+            say_("the frame hint: created API 36 graphics pipeline session (%zu threads)", count);
+          } else {
+            gfx_failed_ = true;
+            say_("the frame hint: API 36 graphics pipeline session failed (r1=%d,r4=%d), falling back",
+                 r1, r4);
+          }
+        }
+      }
+      if (!session_) {
+        session_ = seams_.create(manager_, want.data(), count, init_target);
+        if (!session_) return false;
+      }
     }
     tids_.assign(want.begin(), want.begin() + count);
     std::sort(tids_.begin(), tids_.end());
@@ -304,13 +388,20 @@ class FrameHint {
     if (session_ && !seams_.set_threads) {
       seams_.close(session_);
       session_ = nullptr;
+      graphics_pipeline_ = false;
     }
 
     size_t n = all_.size();
     std::vector<int32_t> ranked;
-    if (n > kMaxSessionThreads) {
+    // API 36 graphics-pipeline sessions enforce `getMaxGraphicsPipelineThreadsCount()` (often 5).
+    // Prefer the top ranked graphics/frame threads up to that limit so PowerHAL accepts the
+    // graphics-pipeline session instead of rejecting 32 threads and falling back to CPU-only.
+    const size_t gfx_cap =
+        (create_using_config_ && !gfx_failed_) || graphics_pipeline_ ? platform_limit() : 0;
+    const size_t limit = gfx_cap > 0 && gfx_cap < kMaxSessionThreads ? gfx_cap : kMaxSessionThreads;
+    if (n > limit) {
       ranked = preferred();
-      n = kMaxSessionThreads;
+      n = limit;
       if (try_threads(ranked, n)) return;
     } else if (try_threads(all_, n)) return;
     const size_t first = n;  // the largest count actually handed over, for the refusal line
@@ -352,8 +443,22 @@ class FrameHint {
   std::mutex lock_;  // all below
   Seams seams_;
   bool loaded_ = false, refused_ = false;
+  bool graphics_pipeline_ = false, gfx_failed_ = false;
   void* manager_ = nullptr;
   void* session_ = nullptr;
+  void* work_duration_ = nullptr;
+  ReportActual2 report2_ = nullptr;
+  WdRelease wd_release_ = nullptr;
+  WdSetI64 wd_set_start_ = nullptr;
+  WdSetI64 wd_set_total_ = nullptr;
+  WdSetI64 wd_set_cpu_ = nullptr;
+  WdSetI64 wd_set_gpu_ = nullptr;
+  CreateUsingConfig create_using_config_ = nullptr;
+  CfgCreate cfg_create_ = nullptr;
+  CfgRelease cfg_release_ = nullptr;
+  CfgSetTids cfg_set_tids_ = nullptr;
+  CfgSetTarget cfg_set_target_ = nullptr;
+  CfgSetBool cfg_set_gfx_ = nullptr;
   std::vector<int32_t> tids_;  // the session's, sorted
   std::vector<int32_t> all_;   // this process's, as last read
   int64_t threads_at_ = -1;     // when they were last read
