@@ -1,0 +1,874 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?=E8=8C=97=E8=8F=A1?= <zheyzxm@gmail.com>
+Date: Tue, 15 Dec 2026 22:12:39 +0900
+Subject: [PATCH] A site calls the extended-range decode in a branch
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Every float or half sample, gather and read of a sampled image decodes the
+codes of a BGR10_XR or BGRA10_XR texture, as which format is bound is known
+at the draw alone. The decode was straight-line: each site computed the
+mapped value of its four lanes, about 30 operations in binary32, for every
+texture, and selected it where the texture's word named one of the formats.
+Few do. In iOS's control centre opening on a Mali-G925 (vivo X200 Pro mini,
+v1.r54p2), where no texture sampled is of those formats, it was a fifth of
+the instructions the shader cores issued: 1691 M for 493 frames, 1331 M
+with the decode written out in a branch at each site, and the cores' busy
+cycles 652 M to 608 M.
+
+Written out, the branches made a function of many sites larger:
+hfb_filter_bank, of 288 samples, took 173,223 words where it took 138,181.
+So a site now branches on the word's test and in the branch calls the
+decode, a kept routine the function defines once for each shape of site,
+which makes the lanes' flags and constants from the word, maps the value
+and tests the word no second time. A slot's test is uniform and made once,
+in the function's first block; a heap element's is made at the site, from
+its handle. A site holds the branch, its phi and the call where it held the
+mapping: hfb_filter_bank takes 135,366 words, and all of the public
+fixtures 2,779,761 where they took 2,785,068. The routine changes only what
+runs in the branch, so a texture of another format runs what it ran with
+the decode written out. The census estimates a site at 44 words, a heap
+element's as measured (a slot's is 39), where it estimated 74. The tests
+that counted a sample's selections and phis, and the clamps of three
+samples' decodes, say so.
+
+The value a site returns is the same on both sides; where the device's own
+value is returned untouched, a device's compiler may now round an
+expression around it another way (1 level of 255 in 0.9% of a frame's
+pixels here).
+
+SEMANTICS_VERSION 2470 -> 2471: every float or half site of a sampled image
+emits other words.
+
+Upstream-Status: Pending
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: 茗菡 <zheyzxm@gmail.com>
+---
+ crates/metal2vulkan/src/cache/mod.rs          |   2 +-
+ crates/metal2vulkan/src/lower/emit.rs         |  60 ++-
+ .../src/lower/texture/extended_unorm.rs       | 344 ++++++++++--------
+ .../metal2vulkan/src/spirv/builder/module.rs  |   5 +-
+ crates/metal2vulkan/src/spirv/ir/module.rs    |   6 +-
+ .../src/tests/engine_bias_reach.rs            |   6 +-
+ .../src/tests/engine_extended_range.rs        |  51 +++
+ .../metal2vulkan/src/tests/engine_sampler.rs  |  19 +-
+ .../src/tests/engine_sampler_completion.rs    |   8 +-
+ 9 files changed, 296 insertions(+), 205 deletions(-)
+
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 2be8a45567a5e1412612382b55e3b5dfc2c287e2..999426336732984e08777c2155c7669f9f70597c 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2470;
++pub const SEMANTICS_VERSION: u32 = 2471;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/lower/emit.rs b/crates/metal2vulkan/src/lower/emit.rs
+index 3f163a43cb111ca7074c11f79417db1537c9fa7a..65f1eec21fd7a5cecaefe151ba78505b0e7b846c 100644
+--- a/crates/metal2vulkan/src/lower/emit.rs
++++ b/crates/metal2vulkan/src/lower/emit.rs
+@@ -34,7 +34,7 @@
+ //! the emitter and surfaced by [`emit_module`] in place of the builder error that aborted the walk.
+ 
+ use std::cell::RefCell;
+-use std::collections::{BTreeMap, BTreeSet};
++use std::collections::{BTreeMap, BTreeSet, HashMap};
+ use std::rc::Rc;
+ 
+ use crate::air::ir::{Body, InstId, InstKind, Value, ValueId, ValueIndex};
+@@ -55,7 +55,9 @@ use crate::spirv::builder::constructs::{ArmEnd, ArmFn};
+ use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
+ use crate::spirv::dead::{remove_dead_keeping, Offer};
+ use crate::spirv::error::{BResult, BuildError, Dangling};
+-use crate::spirv::ids::{BlockId as SBlockId, DemoteTy, GlobalId, TypeId, Value as SValue, VarId};
++use crate::spirv::ids::{
++    BlockId as SBlockId, DemoteTy, FuncId, GlobalId, TypeId, Value as SValue, VarId,
++};
+ use crate::spirv::ir::{
+     BinOp, ConstBits, Constant, ConvOp, ExecMode, ExecModel, MemAccess, PushMember, Type,
+     TypedModule, ValueOrigin,
+@@ -215,6 +217,9 @@ pub struct EmitCx<'a> {
+     /// The sampling routines the function's samples call, each defined at its first call
+     /// (`sampler::routine`).
+     pub(crate) sampling: crate::lower::sampler::routine::Routines,
++    /// The extended-range decode routines the function's sites call, by shape, each defined at
++    /// its first call (`texture::extended_unorm::decoded`).
++    pub(crate) decodes: HashMap<crate::lower::texture::extended_unorm::Routine, FuncId>,
+     /// The quad votes and lanes the open SPIR-V block's fragment quad operations made, which its
+     /// later ones share (`simd::QuadSeen`).
+     pub(crate) quad: Rc<RefCell<crate::lower::simd::QuadSeen>>,
+@@ -249,15 +254,9 @@ enum Invariant {
+     BlockLine(u32),
+     /// A value of a buffer slot's address ([`SlotMemo`]).
+     Slot(SlotMemo),
+-    /// Value `part` of texture slot `texture`'s extended-range decode for a site of lanes `lanes`
+-    /// (`width` of them) ([`EmitCx::extended_decode`]), made from its word in the function's first
+-    /// block.
+-    Extended {
+-        texture: u32,
+-        lanes: u32,
+-        width: u8,
+-        part: u8,
+-    },
++    /// Whether the word of the texture slot it holds names an extended-range format held as UNORM
++    /// codes ([`EmitCx::extended_slot`]), made in the function's first block.
++    Extended(u32),
+     /// Value `part` of the pixel-coordinate scaling of texture slot `texture` sampled through
+     /// runtime sampler slot `sampler` ([`EmitCx::pixel_pair`]), for sites of `lanes` plane lanes
+     /// where the value has lanes, made in the function's first block.
+@@ -304,6 +303,7 @@ impl<'a> EmitCx<'a> {
+             merged: BTreeSet::new(),
+             fault: None,
+             sampling: Default::default(),
++            decodes: HashMap::new(),
+             quad: Default::default(),
+         }
+     }
+@@ -668,32 +668,23 @@ impl<'a> EmitCx<'a> {
+         Ok((before, limit))
+     }
+ 
+-    /// Texture slot `texture`'s extended-range decode for a site whose value is `width` lanes of
+-    /// kind `lanes` (`lower::texture::extended_unorm::Decode`, as its `count` parts): `make`'s
+-    /// values, made once in the function's first block from the slot's word, a push field
+-    /// [`EmitCx::load_push_fields`] loads there, and constants, so they dominate every site and
+-    /// each site of the binding adds its arithmetic and one select, no test of its own.
+-    pub(crate) fn extended_decode(
++    /// Whether texture slot `texture`'s word names an extended-range format held as UNORM codes
++    /// (`lower::texture::extended_unorm`), as `make` tests it: made once in the function's first
++    /// block from the word, a push field [`EmitCx::load_push_fields`] loads there, and constants,
++    /// so it dominates every site of the slot and each branches on it.
++    pub(crate) fn extended_slot(
+         &mut self,
+         fb: &mut FunctionBuilder<'_>,
+-        (texture, lanes, width, count): (u32, u32, u8, u8),
+-        make: impl FnOnce(&mut Self, &mut FunctionBuilder<'_>) -> BResult<Vec<SValue>>,
+-    ) -> BResult<Vec<SValue>> {
+-        let key = |part: u8| Invariant::Extended {
+-            texture,
+-            lanes,
+-            width,
+-            part,
+-        };
+-        let recalled: Option<Vec<SValue>> = (0..count).map(|p| self.recall(fb, key(p))).collect();
+-        if let Some(parts) = recalled {
+-            return Ok(parts);
+-        }
+-        let made = fb.in_entry_block(|fb| make(self, fb))?;
+-        for (part, &v) in (0u8..).zip(&made) {
+-            self.remember_at_entry(fb, key(part), v);
++        texture: u32,
++        make: impl FnOnce(&mut Self, &mut FunctionBuilder<'_>) -> BResult<SValue>,
++    ) -> BResult<SValue> {
++        let key = Invariant::Extended(texture);
++        if let Some(named) = self.recall(fb, key) {
++            return Ok(named);
+         }
+-        Ok(made)
++        let named = fb.in_entry_block(|fb| make(self, fb))?;
++        self.remember_at_entry(fb, key, named);
++        Ok(named)
+     }
+ 
+     /// Value `part` of the pixel-coordinate scaling of texture slot `texture` sampled through
+@@ -1013,6 +1004,7 @@ impl<'a> Emitter<'a> {
+                 merged: BTreeSet::new(),
+                 fault: None,
+                 sampling: Default::default(),
++                decodes: HashMap::new(),
+                 quad: Default::default(),
+             },
+             vars: None,
+diff --git a/crates/metal2vulkan/src/lower/texture/extended_unorm.rs b/crates/metal2vulkan/src/lower/texture/extended_unorm.rs
+index 7055658ca2ac35a94f3b33a0e8102efd4fc31115..aee6a7e953290e349e9f1c894a69ef40e1f56620 100644
+--- a/crates/metal2vulkan/src/lower/texture/extended_unorm.rs
++++ b/crates/metal2vulkan/src/lower/texture/extended_unorm.rs
+@@ -10,12 +10,13 @@
+ //! texture's word (`TextureWord`): a slot's from its resource ID, a heap element's from the bits
+ //! its handle carries ([`HANDLE_EXTENDED`], with `planes::HANDLE_PLANES` for `RGB10A8_2P_XR10`,
+ //! and `HANDLE_WORD`; [`handle_marks`]). So each `float` or `half` sample,
+-//! gather and read of a sampled image keeps the device's value, maps each of its lanes to Metal's
+-//! value as below, and selects the mapped lane where the word names one of these formats and the
+-//! lane holds a channel's code ([`decoded`]). The site adds no block: its arithmetic runs on every
+-//! texture, and the word's test, the lanes' flags and each lane's constants (the binding's
+-//! decode) are made once per texture slot in the function's first block, a heap element's at its
+-//! site:
++//! gather and read of a sampled image keeps the device's value, and where the word names one of
++//! these formats it maps each of its lanes to Metal's value as below and selects the mapped lane
++//! where the lane holds a channel's code ([`decoded`]). Few textures are of these formats and
++//! every site would pay for them, so the site branches on the word's test, which a texture slot
++//! makes once in the function's first block and a heap element at its site, and in the branch
++//! calls the decode, a routine the function defines once for each shape of site ([`Routine`]),
++//! which does everything else, the lanes' flags and constants among it:
+ //!
+ //! - **The code space.** `w = u · m`, where `m` is the field's maximum over the code's step:
+ //!   `1023` for `BGR10_XR`'s 10-bit field, `65535 / 64` for `BGRA10_XR`'s 16-bit field, whose
+@@ -66,9 +67,10 @@ use crate::lower::arith::legal::{FloatFmt, Form, Held};
+ use crate::lower::arith::narrow;
+ use crate::lower::emit::EmitCx;
+ use crate::metal::PixelFormat;
+-use crate::spirv::builder::FunctionBuilder;
++use crate::spirv::builder::constructs::{ArmEnd, ArmFn};
++use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
+ use crate::spirv::error::BResult;
+-use crate::spirv::ids::{TypeId, Value as SValue};
++use crate::spirv::ids::{FuncId, TypeId, Value as SValue};
+ use crate::spirv::ir::{BinOp, ConstBits, Constant, GlslOp, Type as SType};
+ 
+ use crate::metal::resource_word::TextureWord;
+@@ -103,11 +105,12 @@ const _: () = {
+     );
+ };
+ 
+-/// The estimated words the decode adds at a site: the code space, a filter's decorated difference
+-/// or a texel's nudge and floor, the clamp, the value's two products and decorated sum, and the
+-/// selection; a heap element's site adds its decode, with its handle's `RGB10A8_2P_XR10` test and
+-/// that format's bits ([`planes_bits`]; about 26 words), a slot's binding its decode once.
+-pub(crate) const ARM_WORDS: u32 = 74;
++/// The estimated words the decode adds at a site: the branch on the word's test, the call of the
++/// routine in its arm ([`Routine`]) and the phi after it, with a slot's word in the arm or a heap
++/// element's test of its handle before the branch: 39 words at a slot, 44 at a heap element. The
++/// routine's own words, about 150 to 170, are the module's, once for each shape a function's sites
++/// take, as a slot's test is its binding's, once.
++pub(crate) const ARM_WORDS: u32 = 44;
+ 
+ /// The bound of a lane that is not alpha's: past every value of the code space (`[0, 1024)`, a
+ /// filter's included), and finite, so no device's float controls change its clamp.
+@@ -130,7 +133,7 @@ const fn texel_nudge(ten: bool) -> f32 {
+ }
+ 
+ /// The lanes a site's value holds.
+-#[derive(Clone, Copy, Debug)]
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+ pub(crate) enum Lanes {
+     /// A texel's lanes, lane `c` channel `c` after the swizzle.
+     Texel,
+@@ -140,7 +143,7 @@ pub(crate) enum Lanes {
+ 
+ /// Whether the value is one texel's (a read or a gather), whose code the decode takes, or a filter's
+ /// (a sample).
+-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+ pub(crate) enum Source {
+     Texel,
+     Filtered,
+@@ -160,9 +163,23 @@ pub(crate) enum Word {
+     Heap(SValue),
+ }
+ 
+-/// A binding's decode, which every site of its lanes and source shares: made once per texture
+-/// slot from its word, in the function's first block ([`EmitCx::extended_decode`]), and at the
+-/// site for a heap element, whose handle is the site's.
++/// The shape of a site's decode routine (`ModuleBuilder::kept_routine`): what its body depends on.
++/// A function defines one for each shape at its first call ([`decoded`]), and every site of that
++/// shape calls it, so its words are the module's once, as a sampling routine's are
++/// (`lower::sampler::routine`).
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++pub(crate) struct Routine {
++    /// The word is a heap element's handle ([`Word::Heap`]), not a slot's word.
++    heap: bool,
++    lanes: Lanes,
++    source: Source,
++    /// The call passes a read's test of its operands ([`InRange`]).
++    bounded: bool,
++    /// The value's lanes.
++    width: u8,
++}
++
++/// A site's decode, made from its texture's word where that names a format of this module.
+ #[derive(Clone, Debug)]
+ struct Decode {
+     /// Each lane the decode maps (`bool`s): a channel's code (module docs) of a texture whose
+@@ -179,46 +196,6 @@ struct Decode {
+     nudge: Option<SValue>,
+ }
+ 
+-impl Decode {
+-    fn parts(self) -> Vec<SValue> {
+-        let mut parts = vec![self.mapped, self.scale, self.low, self.high];
+-        parts.extend(self.nudge);
+-        parts
+-    }
+-
+-    fn of(parts: &[SValue]) -> Option<Decode> {
+-        match *parts {
+-            [mapped, scale, low, high] => Some(Decode {
+-                mapped,
+-                scale,
+-                low,
+-                high,
+-                nudge: None,
+-            }),
+-            [mapped, scale, low, high, nudge] => Some(Decode {
+-                mapped,
+-                scale,
+-                low,
+-                high,
+-                nudge: Some(nudge),
+-            }),
+-            _ => None,
+-        }
+-    }
+-}
+-
+-impl Lanes {
+-    /// The key of a decode of these lanes for `source` among a binding's decodes: a texel's lanes
+-    /// 0, a gather's of `c` `1 + c`, doubled, and 1 more for a texel's source.
+-    fn key(self, source: Source) -> u32 {
+-        let lanes = match self {
+-            Lanes::Texel => 0,
+-            Lanes::Gather(c) => 1 + c,
+-        };
+-        2 * lanes + u32::from(source == Source::Texel)
+-    }
+-}
+-
+ fn u32_ty(fb: &mut FunctionBuilder<'_>) -> BResult<TypeId> {
+     fb.module().ty(SType::Int {
+         width: 32,
+@@ -306,26 +283,30 @@ fn width(fb: &mut FunctionBuilder<'_>, x: SValue) -> BResult<u8> {
+     })
+ }
+ 
+-/// What a site's test reads of its texture's word: whether it names a format held as UNORM
+-/// codes, the word bits the decode reads (bits 0-12 of the word), and whether the format is
+-/// `RGB10A8_2P_XR10`, whose alpha the decode leaves (module docs).
++/// What the decode reads of a texture's word where the word names a format held as UNORM codes,
++/// which its site's branch tests ([`slot_named`], [`heap_named`]): the word bits (bits 0-12 of the
++/// word), and whether the format is `RGB10A8_2P_XR10`, whose alpha the decode leaves (module docs).
+ #[derive(Clone, Copy)]
+-struct Tested {
+-    named: SValue,
++struct Marks {
+     bits: SValue,
+     planes: SValue,
+ }
+ 
+ /// Whether the format code `format` (a `u32`) is one held as UNORM codes, one range from
+-/// [`FIRST`], and whether it is `RGB10A8_2P_XR10`, the range's first: three instructions.
+-fn named(fb: &mut FunctionBuilder<'_>, format: SValue) -> BResult<(SValue, SValue)> {
++/// [`FIRST`]: two instructions.
++fn named(fb: &mut FunctionBuilder<'_>, format: SValue) -> BResult<SValue> {
+     let u = u32_ty(fb)?;
+     let first = scalar(fb, u, u64::from(FIRST))?;
+     let past = fb.binary(BinOp::ISub, format, first)?;
+     let span = scalar(fb, u, u64::from(SPAN))?;
+-    let named = fb.binary(BinOp::ULessThanEqual, past, span)?;
+-    let planes = fb.binary(BinOp::IEqual, format, first)?;
+-    Ok((named, planes))
++    fb.binary(BinOp::ULessThanEqual, past, span)
++}
++
++/// Whether the format code `format` (a `u32`) is `RGB10A8_2P_XR10`'s, the first of that range.
++fn two_planes(fb: &mut FunctionBuilder<'_>, format: SValue) -> BResult<SValue> {
++    let u = u32_ty(fb)?;
++    let first = scalar(fb, u, u64::from(FIRST))?;
++    fb.binary(BinOp::IEqual, format, first)
+ }
+ 
+ /// The marks an identity heap handle of a texture whose word's format code is `format` (a `u32`)
+@@ -334,7 +315,7 @@ fn named(fb: &mut FunctionBuilder<'_>, format: SValue) -> BResult<(SValue, SValu
+ /// `lower::texture::planes`' readers tell apart), else 0.
+ pub(crate) fn handle_marks(fb: &mut FunctionBuilder<'_>, format: SValue) -> BResult<SValue> {
+     let u = u32_ty(fb)?;
+-    let (named, planes) = named(fb, format)?;
++    let (named, planes) = (named(fb, format)?, two_planes(fb, format)?);
+     let extended = scalar(fb, u, u64::from(HANDLE_EXTENDED))?;
+     let both = scalar(
+         fb,
+@@ -346,38 +327,50 @@ pub(crate) fn handle_marks(fb: &mut FunctionBuilder<'_>, format: SValue) -> BRes
+     fb.select(planes, both, marks)
+ }
+ 
+-/// A slot's word `w`'s test.
+-fn slot_test(fb: &mut FunctionBuilder<'_>, w: SValue) -> BResult<Tested> {
++/// The format code of a slot's word `w`.
++fn slot_format(fb: &mut FunctionBuilder<'_>, w: SValue) -> BResult<SValue> {
+     let u = u32_ty(fb)?;
+     let shift = scalar(fb, u, u64::from(TextureWord::PIXEL_FORMAT_SHIFT))?;
+-    let format = fb.binary(BinOp::ShiftRightLogical, w, shift)?;
+-    let (named, planes) = named(fb, format)?;
+-    Ok(Tested {
+-        named,
++    fb.binary(BinOp::ShiftRightLogical, w, shift)
++}
++
++/// Whether a slot's word `w` names a format held as UNORM codes.
++fn slot_named(fb: &mut FunctionBuilder<'_>, w: SValue) -> BResult<SValue> {
++    let format = slot_format(fb, w)?;
++    named(fb, format)
++}
++
++/// What the decode reads of a slot's word `w`, where [`slot_named`] holds.
++fn slot_marks(fb: &mut FunctionBuilder<'_>, w: SValue) -> BResult<Marks> {
++    let format = slot_format(fb, w)?;
++    Ok(Marks {
+         bits: w,
+-        planes,
++        planes: two_planes(fb, format)?,
+     })
+ }
+ 
+-/// A heap handle `h`'s test: whether it carries [`HANDLE_EXTENDED`], the word bits it carries, and
+-/// whether it carries `planes::HANDLE_PLANES` beside it ([`handle_marks`]).
+-fn heap_test(fb: &mut FunctionBuilder<'_>, h: SValue) -> BResult<Tested> {
++/// Whether a heap handle `h` is of a texture whose word names a format held as UNORM codes: it
++/// carries [`HANDLE_EXTENDED`] ([`handle_marks`]).
++fn heap_named(fb: &mut FunctionBuilder<'_>, h: SValue) -> BResult<SValue> {
+     let u = u32_ty(fb)?;
+     let zero = scalar(fb, u, 0)?;
+     let bit = scalar(fb, u, u64::from(HANDLE_EXTENDED))?;
+     let set = fb.binary(BinOp::BitwiseAnd, h, bit)?;
+-    let named = fb.binary(BinOp::INotEqual, set, zero)?;
++    fb.binary(BinOp::INotEqual, set, zero)
++}
++
++/// What the decode reads of a heap handle `h`, where [`heap_named`] holds: the word bits it
++/// carries, and whether it carries `planes::HANDLE_PLANES`, which it does beside
++/// [`HANDLE_EXTENDED`] alone ([`handle_marks`]).
++fn heap_marks(fb: &mut FunctionBuilder<'_>, h: SValue) -> BResult<Marks> {
++    let u = u32_ty(fb)?;
+     let both = HANDLE_EXTENDED | super::planes::HANDLE_PLANES;
+     let both = scalar(fb, u, u64::from(both))?;
+     let marks = fb.binary(BinOp::BitwiseAnd, h, both)?;
+     let planes = fb.binary(BinOp::IEqual, marks, both)?;
+     let shift = scalar(fb, u, u64::from(super::HANDLE_WORD_SHIFT))?;
+     let bits = fb.binary(BinOp::ShiftRightLogical, h, shift)?;
+-    Ok(Tested {
+-        named,
+-        bits,
+-        planes,
+-    })
++    Ok(Marks { bits, planes })
+ }
+ 
+ /// The value of `x`, the device's `f32` value (a scalar or vector) of a `float` sampled image's
+@@ -386,49 +379,102 @@ fn heap_test(fb: &mut FunctionBuilder<'_>, h: SValue) -> BResult<Tested> {
+ /// device's robustness bounds), each code lane is 0 where it says the read is outside, Metal's
+ /// out-of-bounds texel.
+ ///
+-/// Straight-line: the site computes the mapped value of every lane and selects it where the
+-/// binding's decode maps the lane (`Decode::mapped`), so it adds no block, branch or phi. A
+-/// slot's decode is made once per binding in the function's first block
+-/// ([`EmitCx::extended_decode`]); a heap element's at the site, from its handle.
+-pub(crate) fn decoded(
+-    cx: &mut EmitCx<'_>,
++/// The site branches on the word's test and calls the decode's routine in the branch alone
++/// ([`define`]), so a texture of another format costs it the branch (module docs). A slot's test is
++/// made once in the function's first block ([`EmitCx::extended_slot`]), uniform over the call; a
++/// heap element's at the site, from its handle.
++pub(crate) fn decoded<'c>(
++    cx: &mut EmitCx<'c>,
+     fb: &mut FunctionBuilder<'_>,
+     word: Word,
+     x: SValue,
+     (lanes, source): (Lanes, Source),
+     in_range: Option<InRange<'_>>,
+ ) -> BResult<SValue> {
+-    let n = width(fb, x)?;
+-    let k = match word {
+-        Word::Slot(index) => {
+-            let count = 4 + u8::from(source == Source::Texel);
+-            let key = (index, lanes.key(source), n, count);
+-            let parts = cx.extended_decode(fb, key, |cx, fb| {
+-                let w = super::identity_word(cx, fb, index)?;
+-                let tested = slot_test(fb, w)?;
+-                Ok(decode(fb, tested, (lanes, source), n)?.parts())
+-            })?;
+-            match Decode::of(&parts) {
+-                Some(k) => k,
+-                None => return Err(cx.fail("an extended-range decode without its parts")),
+-            }
++    let width = width(fb, x)?;
++    let named = match word {
++        Word::Slot(index) => cx.extended_slot(fb, index, |cx, fb| {
++            let w = super::identity_word(cx, fb, index)?;
++            slot_named(fb, w)
++        })?,
++        Word::Heap(h) => heap_named(fb, h)?,
++    };
++    let shape = Routine {
++        heap: matches!(word, Word::Heap(_)),
++        lanes,
++        source,
++        bounded: in_range.is_some(),
++        width,
++    };
++    let decode: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, cx| {
++        let w = match word {
++            Word::Slot(index) => super::identity_word(cx, fb, index)?,
++            Word::Heap(h) => h,
++        };
++        let mut args = vec![x, w];
++        if let Some(f) = in_range {
++            args.push(f(fb)?);
+         }
+-        Word::Heap(h) => {
+-            let tested = heap_test(fb, h)?;
+-            decode(fb, tested, (lanes, source), n)?
++        let routine = match cx.decodes.get(&shape) {
++            Some(&f) => f,
++            None => {
++                let f = define(fb.module(), shape)?;
++                cx.decodes.insert(shape, f);
++                f
++            }
++        };
++        match fb.call(routine, &args)? {
++            Some(v) => Ok(ArmEnd::FallThrough(vec![v])),
++            None => Err(cx.fail("an extended-range decode routine without its value")),
+         }
++    });
++    let device: ArmFn<'_, EmitCx<'c>> = Box::new(move |_, _| Ok(ArmEnd::FallThrough(vec![x])));
++    match fb.if_(cx, named, decode, Some(device))?.0[..] {
++        [v] => Ok(v),
++        _ => Err(cx.fail("an extended-range decode without its value")),
++    }
++}
++
++/// Define the decode routine of shape `r` in `mb` (a kept routine, `ModuleBuilder::kept_routine`):
++/// from the device's value `x` (`r.width` lanes of `f32`), the texture's word or handle `w` (a
++/// `u32`) and, where `r` is bounded, whether the read's operands are inside its image (a `bool`),
++/// Metal's value of `x` where `w` names a format held as UNORM codes ([`decoded`]). It tests no
++/// word: its site's branch did ([`slot_named`], [`heap_named`]).
++fn define(mb: &mut ModuleBuilder, r: Routine) -> BResult<FuncId> {
++    let f = mb.ty(SType::Float { width: 32 })?;
++    let u = mb.ty(SType::Int {
++        width: 32,
++        signed: false,
++    })?;
++    let ty = match r.width {
++        1 => f,
++        len => mb.ty(SType::Vector { elem: f, len })?,
++    };
++    let b = mb.ty(SType::Bool)?;
++    let mut fb = mb.kept_routine(ty)?;
++    let x = fb.param(ty)?;
++    let w = fb.param(u)?;
++    let ok = match r.bounded {
++        true => Some(fb.param(b)?),
++        false => None,
+     };
+-    let v = mapped(fb, &k, x)?;
+-    let v = match in_range {
+-        Some(f) => {
+-            let ok = f(fb)?;
+-            let ok = spread_bool(fb, ok, n)?;
+-            let zero = splat_f32(fb, n, 0.0)?;
++    let marks = match r.heap {
++        true => heap_marks(&mut fb, w)?,
++        false => slot_marks(&mut fb, w)?,
++    };
++    let k = decode(&mut fb, marks, (r.lanes, r.source), r.width)?;
++    let v = mapped(&mut fb, &k, x)?;
++    let v = match ok {
++        Some(ok) => {
++            let ok = spread_bool(&mut fb, ok, r.width)?;
++            let zero = splat_f32(&mut fb, r.width, 0.0)?;
+             fb.select(ok, v, zero)?
+         }
+         None => v,
+     };
+-    fb.select(k.mapped, v, x)
++    let v = fb.select(k.mapped, v, x)?;
++    fb.ret(Some(v))?;
++    fb.finish()
+ }
+ 
+ /// `x` (a `bool`) as `n` lanes.
+@@ -497,20 +543,19 @@ fn planes_bits(fb: &mut FunctionBuilder<'_>, planes: SValue, bits: SValue) -> BR
+ }
+ 
+ /// The decode of `n` lanes of kind `lanes` from `source` for a word that names a format of this
+-/// module where `tested`'s test holds, of its word bits (bits 0-12 of the word valid): the lanes
+-/// it maps, and each lane's code space scale, bounds and, for a texel, nudge (module docs). Word
+-/// bits 0 where the test fails map no lane; `RGB10A8_2P_XR10`'s alpha lanes are not mapped.
++/// module, as the branch it is in tested, of its `marks` (bits 0-12 of the word valid): the lanes
++/// it maps, and each lane's code space scale, bounds and, for a texel, nudge (module docs).
++/// `RGB10A8_2P_XR10`'s alpha lanes are not mapped.
+ fn decode(
+     fb: &mut FunctionBuilder<'_>,
+-    tested: Tested,
++    marks: Marks,
+     (lanes, source): (Lanes, Source),
+     n: u8,
+ ) -> BResult<Decode> {
+     let u = u32_ty(fb)?;
+     let f = f32_ty(fb)?;
+     let zero = scalar(fb, u, 0)?;
+-    let bits = fb.select(tested.named, tested.bits, zero)?;
+-    let bits = planes_bits(fb, tested.planes, bits)?;
++    let bits = planes_bits(fb, marks.planes, marks.bits)?;
+     // The field's maximum over the code's step, and a texel's nudge: 10-bit fields for
+     // `BGR10_XR`, which has no alpha, and `RGB10A8_2P_XR10`'s color plane.
+     let alpha_one = scalar(fb, u, u64::from(TextureWord::OUT_OF_BOUNDS_ALPHA_ONE))?;
+@@ -903,13 +948,12 @@ mod tests {
+         }
+     }
+ 
+-    /// The instructions a binding's decode of a texel's four lanes emits, in order, from a word
+-    /// `test` reads: the `Load` of the word left out.
+-    fn emitted(
+-        test: impl FnOnce(
++    /// The instructions `make` emits from a word, in order: the `Load` of the word left out.
++    fn emitted<T>(
++        make: impl FnOnce(
+             &mut crate::spirv::builder::FunctionBuilder<'_>,
+             crate::spirv::ids::Value,
+-        ) -> crate::spirv::error::BResult<super::Tested>,
++        ) -> crate::spirv::error::BResult<T>,
+     ) -> Vec<String> {
+         use crate::spirv::builder::ModuleBuilder;
+         use crate::spirv::ir::{ExecMode, ExecModel, Inst, MemAccess, Type};
+@@ -925,9 +969,7 @@ mod tests {
+         let var = f.local_var(u, Some(zero)).expect("the word's variable");
+         let at = f.var_ptr(var).expect("its pointer");
+         let word = f.load(at, MemAccess::default()).expect("the word");
+-        let tested = test(&mut f, word).expect("the test");
+-        let lanes = (super::Lanes::Texel, super::Source::Texel);
+-        super::decode(&mut f, tested, lanes, 4).expect("the decode");
++        make(&mut f, word).expect("the instructions");
+         f.ret(None).expect("return");
+         let main = f.finish().expect("finish");
+         let size = vec![ExecMode::LocalSize { x: 1, y: 1, z: 1 }];
+@@ -945,14 +987,14 @@ mod tests {
+             .collect()
+     }
+ 
+-    /// A binding's decode, its word's test included, adds four instructions for
+-    /// `RGB10A8_2P_XR10` at a slot and five at a heap element: the range test's `IEqual` or the
+-    /// handle's mark test (`BitwiseAnd`, `IEqual`), and `planes_bits`' three. The rest is the
+-    /// one-image formats' decode: a test of three instructions and a decode of fifteen.
++    /// A site's branch tests its word in three instructions at a slot and two at a heap element,
++    /// and the decode routine the branch calls does not test it again: it reads whether the format
++    /// is `RGB10A8_2P_XR10` (the format's shift and `IEqual`, or the handle's marks, `IEqual` and
++    /// the word bits' shift), rewrites the bits for it (`planes_bits`' three) and decodes the
++    /// one-image formats' in fourteen.
+     #[test]
+-    fn a_decode_adds_four_instructions_at_a_slot_and_five_at_a_heap_element_for_its_planes() {
++    fn a_decode_is_tested_for_by_its_branch_alone() {
+         let decode = [
+-            "Select",
+             // `planes_bits`.
+             "BitwiseAnd",
+             "BitwiseOr",
+@@ -975,22 +1017,26 @@ mod tests {
+             "Select",
+             "Select",
+         ];
+-        let with = |test: &[&str]| -> Vec<String> {
+-            (test.iter().chain(&decode))
++        let with = |marks: &[&str]| -> Vec<String> {
++            (marks.iter().chain(&decode))
+                 .map(|s| (*s).to_owned())
+                 .collect()
+         };
+-        // The format's shift, the range test, and `RGB10A8_2P_XR10`'s `IEqual`.
+-        let slot = with(&["ShiftRightLogical", "ISub", "ULessThanEqual", "IEqual"]);
+-        assert_eq!(emitted(super::slot_test), slot, "a slot's decode");
+-        // The extended mark's test, `RGB10A8_2P_XR10`'s marks' test, and the word's bits.
+-        let heap = with(&[
+-            "BitwiseAnd",
+-            "INotEqual",
+-            "BitwiseAnd",
+-            "IEqual",
+-            "ShiftRightLogical",
+-        ]);
+-        assert_eq!(emitted(super::heap_test), heap, "a heap element's decode");
++        let lanes = (super::Lanes::Texel, super::Source::Texel);
++        let slot = emitted(|f, w| {
++            let marks = super::slot_marks(f, w)?;
++            super::decode(f, marks, lanes, 4)
++        });
++        assert_eq!(slot, with(&["ShiftRightLogical", "IEqual"]), "a slot's");
++        let heap = emitted(|f, h| {
++            let marks = super::heap_marks(f, h)?;
++            super::decode(f, marks, lanes, 4)
++        });
++        let marks = ["BitwiseAnd", "IEqual", "ShiftRightLogical"];
++        assert_eq!(heap, with(&marks), "a heap element's");
++        let test = ["ShiftRightLogical", "ISub", "ULessThanEqual"];
++        assert_eq!(emitted(super::slot_named), test, "a slot's test");
++        let test = ["BitwiseAnd", "INotEqual"];
++        assert_eq!(emitted(super::heap_named), test, "a heap element's test");
+     }
+ }
+diff --git a/crates/metal2vulkan/src/spirv/builder/module.rs b/crates/metal2vulkan/src/spirv/builder/module.rs
+index 7177bebfa898cd822e1c9e61bd3cc003ff4e2f8b..3c0c47ba09d441970b2619b61f940f776055ab17 100644
+--- a/crates/metal2vulkan/src/spirv/builder/module.rs
++++ b/crates/metal2vulkan/src/spirv/builder/module.rs
+@@ -985,8 +985,9 @@ impl ModuleBuilder {
+     /// Start a kept routine returning `ret`: a function the lowering defines once and calls from
+     /// every site that needs it, declared `DontInline` (`OpFunction`'s function control) on every
+     /// serialization (`crate::spirv::serialize::serialize`), the standard SPIR-V statement that its
+-    /// calls stay calls. A linear filter emulation's sum (a texel routine) and one combined
+-    /// binding's sample emulation (a sampling routine) are kept routines. A driver that honours the
++    /// calls stay calls. A linear filter emulation's sum (a texel routine), one combined binding's
++    /// sample emulation (a sampling routine) and a shape of site's extended-range decode
++    /// (`lower::texture::extended_unorm`) are kept routines. A driver that honours the
+     /// control (NVIDIA's) compiles it once where it would otherwise compile it again inside every
+     /// sample that calls it, which made a fragment of a few hundred emulated samples take tens of
+     /// seconds to create on an RTX 3090; one that inlines every function (Mesa's) ignores it. Its
+diff --git a/crates/metal2vulkan/src/spirv/ir/module.rs b/crates/metal2vulkan/src/spirv/ir/module.rs
+index 8b537c31a7b55e3ef725bd5da7fe0285c6bb9e1d..bbf7a132d379b36b35c69a8d0e4803409a92a75d 100644
+--- a/crates/metal2vulkan/src/spirv/ir/module.rs
++++ b/crates/metal2vulkan/src/spirv/ir/module.rs
+@@ -1230,9 +1230,9 @@ pub struct Function {
+     /// `Function`-storage variables, declared at the top of the entry block.
+     pub vars: Vec<VarId>,
+     /// Whether the function is a kept routine (`ModuleBuilder::kept_routine`): one combined
+-    /// binding's sample emulation, which `serialize` declares
+-    /// `DontInline`, so a driver that honours the control compiles it once and calls it from each
+-    /// site.
++    /// binding's sample emulation, or a shape of site's extended-range decode, which `serialize`
++    /// declares `DontInline`, so a driver that honours the control compiles it once and calls it
++    /// from each site.
+     pub kept: bool,
+ }
+ 
+diff --git a/crates/metal2vulkan/src/tests/engine_bias_reach.rs b/crates/metal2vulkan/src/tests/engine_bias_reach.rs
+index f5d9aff7602d0da7334bc5b03b1d46005db71919..e4887ed5c8d5bbeca22f1b674da94dc8e4b3caf8 100644
+--- a/crates/metal2vulkan/src/tests/engine_bias_reach.rs
++++ b/crates/metal2vulkan/src/tests/engine_bias_reach.rs
+@@ -397,8 +397,8 @@ fn hoisted_derivatives_take_the_whole_bias() {
+ 
+ /// Outside a fragment function the bias is the explicit level unclamped: no `FClamp` of a bias in
+ /// `sample_bias_kernel` (two biases and two minimum-LOD clamps, formerly two `FClamp(bias, ±max)`).
+-/// Its one `FClamp` a sample is the extended-range decode's clamp of its code space
+-/// (`lower::texture::extended_unorm`).
++/// Its one `FClamp` is the extended-range decode's clamp of its code space, in the routine its
++/// three samples call (`lower::texture::extended_unorm`).
+ #[test]
+ fn a_base_level_takes_the_whole_bias() {
+     let Some(bc) = assemble_file("sampling_completion.ll") else {
+@@ -407,7 +407,7 @@ fn a_base_level_takes_the_whole_bias() {
+     for stem in ["moltenvk-m3", "runtime-floor"] {
+         let a = ok(&bc, "sample_bias_kernel", &p(stem));
+         let s = shape(&a);
+-        assert_eq!(s.glsl_count(GLSL_FCLAMP), 3, "{stem}");
++        assert_eq!(s.glsl_count(GLSL_FCLAMP), 1, "{stem}");
+         assert_eq!(s.count(OP_IMAGE_SAMPLE_EXPLICIT_LOD), 3, "{stem}");
+     }
+ }
+diff --git a/crates/metal2vulkan/src/tests/engine_extended_range.rs b/crates/metal2vulkan/src/tests/engine_extended_range.rs
+index d5e80b66a3f53ef96e97807b8b9383c8e61df177..f9d2c979b5253fbae21365891d6746a97050dc14 100644
+--- a/crates/metal2vulkan/src/tests/engine_extended_range.rs
++++ b/crates/metal2vulkan/src/tests/engine_extended_range.rs
+@@ -391,3 +391,54 @@ fn half_value(bits: u16) -> f32 {
+     };
+     (sign * magnitude) as f32
+ }
++
++/// What a texture of another format pays for the decode of a `BGR10_XR` or `BGRA10_XR` texture's
++/// codes (`lower::texture::extended_unorm`) at a site: one branch. On every committed profile, the
++/// block of a kernel's sample or gather ends in a branch on a word of the texture, with no
++/// floating-point arithmetic between the two, so the decode's arithmetic is in the routine the
++/// branch calls alone.
++#[test]
++fn a_site_branches_around_the_extended_range_decode() {
++    use crate::pipeline::testing::{compile_with, link_standalone};
++    use crate::spirv::testing::committed_profiles;
++    use crate::tests::engine_identity_contain::insts;
++    use samples::{sample_kernel, words, Through};
++    const LABEL: u32 = 248;
++    const BRANCH_CONDITIONAL: u32 = 250;
++    // OpImageSampleImplicitLod, OpImageSampleExplicitLod and OpImageGather.
++    const ACCESSES: [u32; 3] = [87, 88, 96];
++    // OpFNegate, and OpFAdd, OpFSub, OpFMul, OpFDiv, OpVectorTimesScalar.
++    const FLOATS: [u32; 6] = [127, 129, 131, 133, 136, 142];
++    let linear = words(true, 1, false, 0);
++    let mut cases = Vec::new();
++    for (half, gather) in [(false, false), (true, false), (false, true), (true, true)] {
++        let text = sample_kernel(Through::Constexpr(linear), half, (0, 0), gather);
++        let Some(bc) = assemble("site", &text) else {
++            return;
++        };
++        cases.push((format!("half {half}, gather {gather}"), bc));
++    }
++    for (stem, p) in committed_profiles().expect("profiles") {
++        for (case, bc) in &cases {
++            let what = format!("{case} on {stem}");
++            let a = compile_with(bc, "k", &p, &LowerInputs::new())
++                .unwrap_or_else(|e| panic!("{what}: {e}"));
++            let (_, words) = link_standalone(&a, &p).unwrap_or_else(|e| panic!("{what}: {e}"));
++            let (mut accesses, mut floats, mut after) = (0, 0, false);
++            for (op, _) in insts(&words) {
++                match op {
++                    LABEL => after = false,
++                    BRANCH_CONDITIONAL if after => accesses += 1,
++                    _ if ACCESSES.contains(&op) => after = true,
++                    _ if after && FLOATS.contains(&op) => floats += 1,
++                    _ => {}
++                }
++            }
++            assert_eq!(
++                (accesses, floats),
++                (1, 0),
++                "{what}: accesses whose block ends in a branch, float arithmetic before it"
++            );
++        }
++    }
++}
+diff --git a/crates/metal2vulkan/src/tests/engine_sampler.rs b/crates/metal2vulkan/src/tests/engine_sampler.rs
+index 13e5bb6d5d05e2ebca7b06998f9c0cf592c99cc8..7ea00420676bcd81af8cc391260f89aa861968b2 100644
+--- a/crates/metal2vulkan/src/tests/engine_sampler.rs
++++ b/crates/metal2vulkan/src/tests/engine_sampler.rs
+@@ -406,14 +406,15 @@ declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr a
+ !6 = !{i32 2, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"s"}
+ "#;
+ 
+-/// An implicit sample through a runtime sampler slot is one sample instruction. The only branch
+-/// on a profile without native null descriptors guards the texture's occupancy. The slot's word
++/// An implicit sample through a runtime sampler slot is one sample instruction. The slot's word
+ /// chooses a scale of 1 or the reciprocal size in ALU (`PrecisionNote::PixelSamplerScaling`).
+-/// Multiplying by it gives the device's normalized coordinates without a second sample. An
+-/// extended-range texture's codes are decoded in ALU and selected by the slot's word
+-/// (`lower::texture::extended_unorm`). Neither choice needs a selection or phi. A second sample
+-/// for pixel coordinates and a branch on the word at each site together took one fragment
+-/// shader of several hundred such sites from 161,140 words to 315,131.
++/// Multiplying by it gives the device's normalized coordinates without a second sample, so the
++/// choice needs no selection or phi. A second sample for pixel coordinates and a branch on the
++/// word at each site together took one fragment shader of several hundred such sites from 161,140
++/// words to 315,131. An extended-range texture's codes are decoded in ALU, by a routine the site
++/// calls in a branch on the slot's word (`lower::texture::extended_unorm`): the site's one
++/// selection and phi beside the guard of the texture's occupancy, the only other branch, on a
++/// profile without native null descriptors.
+ #[test]
+ fn a_runtime_samplers_implicit_sample_is_one_sample() {
+     let Some(bc) = assemble("slot_sample_fragment", SLOT_SAMPLE_FRAGMENT) else {
+@@ -425,8 +426,8 @@ fn a_runtime_samplers_implicit_sample_is_one_sample() {
+         assert_eq!(count(&a, OP_IMAGE_SAMPLE_EXPLICIT_LOD), 0, "{stem}");
+         assert_eq!(count(&a, OP_IMAGE_GATHER), 0, "{stem}");
+         let guard = usize::from(!p.fields().descriptors.null_descriptor);
+-        assert_eq!(count(&a, OP_SELECTION_MERGE), guard, "{stem}");
+-        assert_eq!(count(&a, OP_PHI), guard, "{stem}");
++        assert_eq!(count(&a, OP_SELECTION_MERGE), guard + 1, "{stem}");
++        assert_eq!(count(&a, OP_PHI), guard + 1, "{stem}");
+         assert_eq!(
+             uncontracted_differences(&a.module.words),
+             (1, 1),
+diff --git a/crates/metal2vulkan/src/tests/engine_sampler_completion.rs b/crates/metal2vulkan/src/tests/engine_sampler_completion.rs
+index d0c5bb8ea98da9c79c9eee06177bd3ad7ad67de8..8c0ad03904347a200c1ba8a8c33206664bf89913 100644
+--- a/crates/metal2vulkan/src/tests/engine_sampler_completion.rs
++++ b/crates/metal2vulkan/src/tests/engine_sampler_completion.rs
+@@ -281,10 +281,10 @@ fn bias_and_clamp_outside_a_fragment_are_explicit_levels() {
+     assert_eq!(uses(&a, "sampler.sample_base_level"), 3);
+     assert_eq!(count(&a, OP_IMAGE_SAMPLE_EXPLICIT_LOD), 3);
+     assert_eq!(count(&a, OP_IMAGE_SAMPLE_IMPLICIT_LOD), 0);
+-    // Two biases (one dynamic, one constant), unclamped, and two minimum-LOD clamps. Each of the
+-    // three samples' one `FClamp` is the extended-range decode's clamp of its code space
+-    // (`lower::texture::extended_unorm`).
+-    assert_eq!(glsl(&a, GLSL_FCLAMP), 3);
++    // Two biases (one dynamic, one constant), unclamped, and two minimum-LOD clamps. The one
++    // `FClamp` is the extended-range decode's clamp of its code space, in the routine the three
++    // samples call (`lower::texture::extended_unorm`).
++    assert_eq!(glsl(&a, GLSL_FCLAMP), 1);
+     assert_eq!(glsl(&a, GLSL_FMAX), 2);
+     let v = ok(&bc, "vertex_bias", &m3());
+     assert_eq!(uses(&v, "sampler.sample_base_level"), 1);
