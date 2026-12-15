@@ -42,8 +42,3 @@ Runtime-cache-Vulkan-format-features-per-device.patch
 Without-raster-order-restart-before-a-split-fetch-dr.patch
 Wait-for-GPU-submissions-via-SYNC_FD-eventfd-on-Linu.patch
 Runtime-expose-writable-vertex-fragment-buffer-slot-.patch
-Runtime-record-only-the-destination-span-of-a-buffer.patch
-Runtime-enable-the-ARM-rasterization-order-alias-and.patch
-Runtime-reuse-a-single-level-2D-colour-texture-s-sam.patch
-Runtime-key-the-framebuffer-cache-by-a-reused-sample.patch
-Runtime-key-resolve-framebuffers-by-a-reused-sampled.patch
