@@ -11,6 +11,7 @@
 #include "panel_clients.h"
 #include "iokit.h"
 #include "iosurface.h"
+#include "jetsam.h"
 #include "torch.h"
 #include "wifi.h"
 
@@ -123,6 +124,10 @@ struct Proc {
   char cwd[512];                  // process-wide virtual guest working directory (inherited)
   uint64_t coalition_id[2];       // resource (0) and jetsam (1) coalition ids (inherited)
   uint64_t start_abstime;         // mach_absolute_time when this process started
+  int32_t jetsam_priority;        // XNU memorystatus priority (-1 = unset; 0=idle, 30=bg, 100=fg)
+  int64_t spawn_ns;               // steady_clock ns when this process slot was created
+  int64_t jetsam_updated_ns;      // steady_clock ns of last jetsam priority update
+  int64_t suspended_ns;           // steady_clock ns when suspend_count rose from 0
   uint64_t tcp_rx_bytes, tcp_tx_bytes, tcp_rx_packets, tcp_tx_packets;
   uint64_t udp_rx_bytes, udp_tx_bytes, udp_rx_packets, udp_tx_packets;
 };
@@ -370,6 +375,10 @@ void init_first(int32_t pid) {
   p.coalition_id[0] = 1;
   p.coalition_id[1] = 2;
   p.start_abstime = commpage::absolute_time();
+  p.jetsam_priority = jetsam::kPriorityUnset;
+  p.spawn_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+                   .count();
   g_self = 0;
 }
 
@@ -537,6 +546,32 @@ void on_exit(int status) {
 // DNS daemons), active camera capture, and foreground apps are never shed.
 int32_t memorystatus_level() { return g ? g->mem_level.load() : 80; }
 
+void set_jetsam_priority(int32_t pid, int32_t priority) {
+  if (!g || pid <= 0) return;
+  const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch())
+                          .count();
+  char comm[17] = {};
+  bool updated = false;
+  {
+    shm::Hold h(g->lock);
+    Proc* p = by_pid(pid);
+    if (p && !p->exited) {
+      p->jetsam_priority = priority;
+      p->jetsam_updated_ns = now;
+      memcpy(comm, p->comm, sizeof comm);
+      updated = true;
+    }
+  }
+  if (updated) {
+    static std::atomic<bool> logged_once{false};
+    if (!logged_once.exchange(true, std::memory_order_relaxed)) {
+      logf("ikernel: memorystatus: priority tracking active (first: pid %d %s prio %d)", pid, comm,
+           priority);
+    }
+  }
+}
+
 bool host_mem_available_bytes(uint64_t* out) {
   if (!out) return false;
   long avail_kb = 0, free_kb = 0;
@@ -608,12 +643,6 @@ bool is_protected_daemon(const char* path) {
 
 namespace {
 
-bool is_webkit_helper(std::string_view gp) {
-  return gp.find("com.apple.WebKit.WebContent") != std::string_view::npos ||
-         gp.find("com.apple.WebKit.Networking") != std::string_view::npos ||
-         gp.find("com.apple.WebKit.GPU") != std::string_view::npos;
-}
-
 void shed_under_pressure() {
   static std::atomic<int64_t> last_ns{0};
   const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -626,57 +655,83 @@ void shed_under_pressure() {
   if (now - last < 1000000000LL) return;
   if (!last_ns.compare_exchange_strong(last, now)) return;
 
-  long total_kb = 0, avail_kb = 0;
-  if (FILE* f = fopen("/proc/meminfo", "r")) {
+  jetsam::MemInfo mi{};
+  if (FILE* f = fopen("/proc/meminfo", "re")) {
     char line[128];
+    int got = 0;
     while (fgets(line, sizeof line, f)) {
-      if (sscanf(line, "MemTotal: %ld", &total_kb) == 1) continue;
-      if (sscanf(line, "MemAvailable: %ld", &avail_kb) == 1) break;
+      long v = 0;
+      if (sscanf(line, "MemTotal: %ld", &v) == 1) { mi.total_kb = v; ++got; }
+      else if (sscanf(line, "MemAvailable: %ld", &v) == 1) { mi.avail_kb = v; ++got; }
+      else if (sscanf(line, "SwapTotal: %ld", &v) == 1) { mi.swap_total_kb = v; ++got; }
+      else if (sscanf(line, "SwapFree: %ld", &v) == 1) { mi.swap_free_kb = v; ++got; }
+      if (got >= 4) break;
     }
     fclose(f);
   }
-  if (total_kb <= 0) return;
-  long pct = avail_kb * 100 / total_kb;
-  if (pct < 0) pct = 0;
-  if (pct > 100) pct = 100;
-  g->mem_level = static_cast<int32_t>(pct);
-  if (pct >= 12) return;
-  const bool severe = pct < 6;
+  if (mi.total_kb <= 0) return;
+  const int32_t pct = jetsam::mem_level_pct(mi);
+  g->mem_level = pct;
+  const jetsam::Pressure pressure = jetsam::classify_pressure(mi);
+  if (pressure == jetsam::Pressure::kNone) return;
 
-  struct Victim {
-    int32_t pid;
-    int32_t host;
-    int tier;
-    char path[256];
+  struct Snap {
+    jetsam::Candidate cand;
+    char path_buf[256];
   };
-  static thread_local Victim victims[kMaxProcs];
+  static thread_local Snap snaps[kMaxProcs];
+  static thread_local jetsam::Candidate cands[kMaxProcs];
+  static thread_local jetsam::SelectedVictim selected[kMaxProcs];
   int n = 0;
+  int live_apps = 0;
+  int bg_apps = 0;
   {
     shm::Hold h(g->lock);
     for (auto& p : g->procs) {
-      if (!p.used || p.exited || p.host_pid <= 0 || p.pid == 1) continue;
-      const std::string_view gp(p.path);
-      int tier;
-      if (gp.find(".appex/") != std::string_view::npos) {
-        if (is_webkit_helper(gp)) {
-          if (!severe) continue;
-          tier = 1;  // active WebKit helper: only shed under severe memory pressure
-        } else {
-          tier = 0;  // on-demand extension: shed first, restarted when asked again
-        }
-      } else if (severe && !is_protected_daemon(p.path) &&
-               gp.find(".app/") == std::string_view::npos &&
-               (gp.starts_with("/usr/libexec/") || gp.starts_with("/System/Library/")))
-        tier = 1;  // a non-core system daemon binary, never an app or protected daemon
-      else
-        continue;
-      victims[n].pid = p.pid;
-      victims[n].host = p.host_pid;
-      victims[n].tier = tier;
-      snprintf(victims[n].path, sizeof victims[n].path, "%s", p.path);
+      if (!p.used || p.exited || p.host_pid <= 0 || p.pid <= 1) continue;
+      Snap& s = snaps[n];
+      snprintf(s.path_buf, sizeof s.path_buf, "%s", p.path);
+      s.cand = {};
+      s.cand.pid = p.pid;
+      s.cand.host_pid = p.host_pid;
+      s.cand.jetsam_priority = p.jetsam_priority;
+      s.cand.suspend_count = __atomic_load_n(&p.suspend_count, __ATOMIC_ACQUIRE);
+      s.cand.spawn_ns = p.spawn_ns;
+      s.cand.backgrounded_ns = std::max(p.jetsam_updated_ns, p.suspended_ns);
+      s.cand.protected_daemon = is_protected_daemon(s.path_buf);
+      s.cand.path = s.path_buf;
+      if (jetsam::is_app(s.cand.path) && !s.cand.protected_daemon) {
+        ++live_apps;
+        if (jetsam::is_eligible_background_app(s.cand)) ++bg_apps;
+      }
       ++n;
     }
   }
+  // Read anonymous+swap footprint outside g->lock for eligible background apps so the
+  // largest memory hogs are reclaimed first.
+  for (int i = 0; i < n; ++i) {
+    if (jetsam::is_eligible_background_app(snaps[i].cand)) {
+      Memory mem{};
+      if (memory(snaps[i].cand.host_pid, mem, /*want_vsize=*/false))
+        snaps[i].cand.footprint_bytes = mem.footprint();
+    }
+    cands[i] = snaps[i].cand;
+  }
+
+  const int nsel = jetsam::select_victims(cands, n, pressure, now, selected, kMaxProcs);
+  if (nsel == 0 && pressure >= jetsam::Pressure::kModerate) {
+    static std::atomic<int64_t> last_diag_ns{0};
+    int64_t ld = last_diag_ns.load(std::memory_order_relaxed);
+    if (now - ld >= 15000000000LL && last_diag_ns.compare_exchange_strong(ld, now)) {
+      logf("ikernel: jetsam: pressure=%d (avail %ld/%ld kB, swap %ld/%ld kB) but 0 victims "
+           "(live_apps=%d bg_eligible=%d)",
+           static_cast<int>(pressure), static_cast<long>(mi.avail_kb),
+           static_cast<long>(mi.total_kb), static_cast<long>(mi.swap_free_kb),
+           static_cast<long>(mi.swap_total_kb), live_apps, bg_apps);
+    }
+    return;
+  }
+
   // A batch a tick, lowest tier first. Shed processes come back (chronod respawns a shed
   // widget extension), so not the same path twice in 20 s: re-killing it each second is churn,
   // not relief. Capacity 512 (> 20 s * 16 severe kills/s = 320), only expired slots reused,
@@ -687,37 +742,46 @@ void shed_under_pressure() {
     uint64_t hash;
     int64_t at_ns;
   } shed[kCooldownCap];
-  const int budget = severe ? 16 : 8;
+  const int total_budget = jetsam::max_total_kills(pressure);
+  const int app_budget = jetsam::max_app_kills(pressure);
   int killed = 0;
-  for (int tier = 0; tier <= 1 && killed < budget; ++tier) {
-    for (int i = 0; i < n && killed < budget; ++i) {
-      if (victims[i].tier != tier) continue;
-      uint64_t vh = 1469598103934665603ull;
-      for (const char* s = victims[i].path; *s; ++s) {
-        vh ^= static_cast<uint8_t>(*s);
-        vh *= 1099511628211ull;
-      }
-      if (vh == 0) vh = 1;
-      bool recent = false;
-      int free_slot = -1;
-      for (int j = 0; j < kCooldownCap; ++j) {
-        if (shed[j].hash == vh && now - shed[j].at_ns < kCooldownNs) {
-          recent = true;
-          break;
-        }
-        if (free_slot < 0 && (shed[j].hash == 0 || now - shed[j].at_ns >= kCooldownNs))
-          free_slot = j;
-      }
-      if (recent) continue;
-      if (::kill(victims[i].host, SIGKILL) != 0) continue;
-      ++killed;
-      if (free_slot >= 0) {
-        shed[free_slot].hash = vh;
-        shed[free_slot].at_ns = now;
-      }
-      logf("ikernel: jetsam: pid %d (%s, host %d) shed at memory level %d (available %ld of %ld kB)",
-           victims[i].pid, victims[i].path, victims[i].host, g->mem_level.load(), avail_kb, total_kb);
+  int apps_killed = 0;
+  for (int i = 0; i < nsel && killed < total_budget; ++i) {
+    const int tier = selected[i].tier;
+    if (tier == 1 && apps_killed >= app_budget) continue;
+    const jetsam::Candidate& v = cands[selected[i].index];
+    uint64_t vh = 1469598103934665603ull;
+    for (char ch : v.path) {
+      vh ^= static_cast<uint8_t>(ch);
+      vh *= 1099511628211ull;
     }
+    if (vh == 0) vh = 1;
+    bool recent = false;
+    int free_slot = -1;
+    for (int j = 0; j < kCooldownCap; ++j) {
+      if (shed[j].hash == vh && now - shed[j].at_ns < kCooldownNs) {
+        recent = true;
+        break;
+      }
+      if (free_slot < 0 && (shed[j].hash == 0 || now - shed[j].at_ns >= kCooldownNs))
+        free_slot = j;
+    }
+    if (recent) continue;
+    if (::kill(v.host_pid, SIGKILL) != 0) continue;
+    ++killed;
+    if (tier == 1) ++apps_killed;
+    if (free_slot >= 0) {
+      shed[free_slot].hash = vh;
+      shed[free_slot].at_ns = now;
+    }
+    logf("ikernel: jetsam: pid %d (%.*s, host %d) tier=%d prio=%d susp=%d rss=%lluMiB "
+         "shed at pressure=%d level=%d (avail %ld/%ld kB, swap %ld/%ld kB)",
+         v.pid, static_cast<int>(v.path.size()), v.path.data(), v.host_pid, tier,
+         v.jetsam_priority, v.suspend_count,
+         static_cast<unsigned long long>(v.footprint_bytes >> 20),
+         static_cast<int>(pressure), pct, static_cast<long>(mi.avail_kb),
+         static_cast<long>(mi.total_kb), static_cast<long>(mi.swap_free_kb),
+         static_cast<long>(mi.swap_total_kb));
   }
 }
 
@@ -951,6 +1015,10 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     p.coalition_id[0] = spawn_coal[0] ? spawn_coal[0] : (self().coalition_id[0] ? self().coalition_id[0] : 1);
     p.coalition_id[1] = spawn_coal[1] ? spawn_coal[1] : (self().coalition_id[1] ? self().coalition_id[1] : 2);
     p.start_abstime = commpage::absolute_time();
+    p.jetsam_priority = jetsam::kPriorityUnset;
+    p.spawn_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                     std::chrono::steady_clock::now().time_since_epoch())
+                     .count();
     const char* cur_cwd = path::cwd();
     snprintf(p.cwd, sizeof p.cwd, "%s", (cur_cwd && cur_cwd[0]) ? cur_cwd : "/");
     p.sandboxed = self().sandboxed || spawn_sandbox;
@@ -961,6 +1029,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     shm::wake_all(&g->events);
     p.task = slot;
     p.suspend_count = (flags & 0x80) ? 1 : 0;  // POSIX_SPAWN_START_SUSPENDED
+    if (p.suspend_count > 0) p.suspended_ns = p.spawn_ns;
     snprintf(p.path, sizeof p.path, "%s", gpath);
     set_comm(p, gpath);
   }
@@ -1162,6 +1231,10 @@ trap::Sys fork() {
     p.coalition_id[0] = self().coalition_id[0] ? self().coalition_id[0] : 1;
     p.coalition_id[1] = self().coalition_id[1] ? self().coalition_id[1] : 2;
     p.start_abstime = commpage::absolute_time();
+    p.jetsam_priority = jetsam::kPriorityUnset;
+    p.spawn_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                     std::chrono::steady_clock::now().time_since_epoch())
+                     .count();
     const char* cur_cwd = path::cwd();
     snprintf(p.cwd, sizeof p.cwd, "%s", (cur_cwd && cur_cwd[0]) ? cur_cwd : "/");
     p.sandboxed = self().sandboxed;
@@ -1802,6 +1875,7 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
         if (!p.used || p.exited || p.pgid != target_gpgid || p.host_pid <= 0) continue;
         if (sig == SIGCONT && p.suspend_count > 0) {
           __atomic_store_n(&p.suspend_count, 0, __ATOMIC_RELEASE);
+          p.suspended_ns = 0;
           shm::wake_all(&p.suspend_seq);
         }
         if (p.pid == self().pid && sig != 0 && sig != SIGKILL && sig != SIGSTOP && sig != SIGCONT &&
@@ -1831,13 +1905,11 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
   if (sig == 0) return trap::Sys::ok();
   if (sig == SIGCONT) {
     // Also releases a child held by POSIX_SPAWN_START_SUSPENDED.
-    Proc* p;
-    {
-      shm::Hold h(g->lock);
-      p = by_pid(gpid);
-    }
+    shm::Hold h(g->lock);
+    Proc* p = by_pid(gpid);
     if (p && p->suspend_count > 0) {
       __atomic_store_n(&p->suspend_count, 0, __ATOMIC_RELEASE);
+      p->suspended_ns = 0;
       shm::wake_all(&p->suspend_seq);
     }
   }
@@ -1926,13 +1998,16 @@ bool info_of_pid(int32_t pid, Info* out) {
 trap::Sys getppid() { return trap::Sys::ok(static_cast<uint64_t>(self().ppid)); }
 
 trap::Sys suspend_resume(int32_t pid, bool suspend) {
+  const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch())
+                          .count();
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   if (!p) return trap::Sys::fail(d::ESRCH_);
   if (suspend) {
-    __atomic_add_fetch(&p->suspend_count, 1, __ATOMIC_RELEASE);
+    if (__atomic_add_fetch(&p->suspend_count, 1, __ATOMIC_RELEASE) == 1) p->suspended_ns = now;
   } else if (p->suspend_count > 0) {
-    __atomic_sub_fetch(&p->suspend_count, 1, __ATOMIC_RELEASE);
+    if (__atomic_sub_fetch(&p->suspend_count, 1, __ATOMIC_RELEASE) == 0) p->suspended_ns = 0;
     shm::wake_all(&p->suspend_seq);
   }
   return trap::Sys::ok();
