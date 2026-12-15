@@ -54,7 +54,7 @@ final class Gpu {
     static final String PANVK = "libvulkan_panfrost.so";
     private static final String SHIM = "libidroid_vulkan.so";
     /** Beside the root: the driver the last host that took a device had ("system", "turnip", "panvk"). */
-    private static final String DRIVER = "gpu-driver";
+    static final String DRIVER = "gpu-driver";
 
     enum Driver {
         SYSTEM("system", "the device's driver"),
@@ -396,20 +396,16 @@ final class Gpu {
         }
         // The small floor once could not promise the iOS compositor's blends, so a phone
         // kept the compositor on the CPU (Probe.APPS). The blends now have shader fallbacks
-        // at the small floor (gpu/patches/metal2vulkan/0049-0053), so a phone tries the
-        // compositor on the GPU first: everything on GPU (Probe.YES, `full`), then the
-        // compositor on the GPU with RenderBox kept on the CPU, before the settled
-        // apps-on-GPU boot. Each new rung is tried once per package and system
-        // (gpu-full-try): one that boots without its Home Screen lands is not tried again,
-        // and the boot settles on the rung below it. `fullFailed` is that file's level:
-        // 2 = everything-on-GPU did not land (it is skipped), 1 = the compositor on the GPU
-        // did not land (both rungs are skipped). A phone tries the adapterless attempts
-        // before the adapter (gpu/host/vulkan_adapt.h: it is for drivers below Vulkan 1.3,
-        // and on a 1.3 driver it only adds a layer that turned app rendering slower than
-        // the CPU path), both before settling for a services-only phone boot.
+        // at the small floor, so a phone tries the compositor on the GPU with RenderBox kept
+        // on the CPU (`RB_DISABLE_GPU=1`) before the settled apps-on-GPU boot. Keeping
+        // RenderBox on the CPU avoids its 40+ unsupported pipeline refusals and transparent
+        // icon flatten faults on small-floor GPUs while keeping 100% of CoreAnimation
+        // compositing, blurs, backdrops, wallpapers, and Metal apps on the GPU.
+        // Each new rung is tried once per package and system (gpu-full-try): one that boots
+        // without its Home Screen lands is not tried again (`fullFailed == 1` skips Probe.YES).
+        // A phone tries the adapterless attempts before the adapter (gpu/host/vulkan_adapt.h:
+        // it is for drivers below Vulkan 1.3), both before settling for a services-only boot.
         if (device == Device.PHONE) {
-            if (fullFailed == 0 || 2 < fullFailed)
-                order.add(new Attempt(Driver.SYSTEM, true, false, Probe.YES, true));
             if (fullFailed == 0 || 1 < fullFailed)
                 order.add(new Attempt(Driver.SYSTEM, true, false, Probe.YES));
             order.add(new Attempt(Driver.SYSTEM, true, false, Probe.APPS));

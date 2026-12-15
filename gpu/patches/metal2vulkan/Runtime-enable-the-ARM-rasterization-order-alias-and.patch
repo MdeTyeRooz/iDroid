@@ -1,0 +1,386 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: basic049 <198170029+basic049@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 17:00:16 +0800
+Subject: [PATCH] Runtime: enable the ARM rasterization-order alias and trace
+ fetch splits
+
+The runtime queried and enabled only VK_EXT_rasterization_order_attachment_access.
+Vulkan publishes the same feature structure and flags under
+VK_ARM_rasterization_order_attachment_access. Recognize either alias, enable one
+name only (EXT when both are listed), and map the ARM name to the translator's
+existing rasterization-order extension and feature.
+
+The pass trace now records the alias the created device enabled
+(raster_order=ext|arm|both|none) and the source draws and triangles that the
+no-raster-order framebuffer-fetch fallback split, so a device trace can show
+whether that fallback ran.
+
+Verified with nightly-2026-11-03 and WinLibs MinGW: targeted runtime tests pass
+(ARM alias capability, Mali-G715 device, README floor table, extension mapping,
+pass trace). The API signature derivation accepts the changed constant value.
+
+Upstream-Status: Pending
+Signed-off-by: basic049 <198170029+basic049@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/README.md         |  1 +
+ crates/metal2vulkan-runtime/src/command.rs    |  9 +++-
+ crates/metal2vulkan-runtime/src/device.rs     | 19 +++++++
+ crates/metal2vulkan-runtime/src/floor.rs      | 38 ++++++++------
+ crates/metal2vulkan-runtime/src/pass_trace.rs | 33 ++++++++++--
+ .../src/render_encoder.rs                     |  4 ++
+ .../metal2vulkan-runtime/src/tests/floor.rs   | 50 +++++++++++++++++++
+ crates/metal2vulkan/tests/api_signatures.tsv  |  2 +-
+ 8 files changed, 135 insertions(+), 21 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index f01598ad23712cd2bdecefc79cc0a3472527350c..78214774e17cd872692b2e1917dda5bad455ca13 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -7776,6 +7776,7 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
+ | `VK_EXT_attachment_feedback_loop_layout` | device, with the feedback loop | a draw's read of an attachment of its own pass through a texture, in the feedback layout (Render encoders) |
+ | `VK_EXT_attachment_feedback_loop_dynamic_state` | device, with the feedback loop | the loop's enable as every render pipeline's dynamic state, which each draw sets to the colour aspect where it reads an attachment through the loop and to none elsewhere (Render encoders) |
+ | `VK_EXT_rasterization_order_attachment_access` | device, where colour access is reported | order a fragment's in-place colour reads after earlier fragments of the same draw in primitive order |
++| `VK_ARM_rasterization_order_attachment_access` | device, where colour access is reported | the ARM name of the same extension and feature as the EXT name above; device creation prefers EXT where both are listed |
+ | `VK_EXT_shader_tile_image` | device, with the feedback loop, where listed with its colour read and coherent reads accelerated | a fragment function's colour read (`[[color(n)]]`) in place through the attachment's tile image, coherent, through the colour read feature below (Attachment reads, below) |
+ | `VK_KHR_vertex_attribute_divisor` | device, where listed | a vertex layout stepped per instance at a rate above 1, through the step-rate feature below |
+ | `VK_EXT_vertex_attribute_divisor` | device, where listed | the same, on a device that lists only this extension, which the KHR was promoted from with the same feature and pipeline structures |
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 0bca94397b4fedfded0fcab7c909936e5ac365ae..3dfd55d60ac0c21fc3eaa66d91d157ea4338f7c7 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -1439,6 +1439,13 @@ impl Building {
+         self.gpu.trace.as_deref_mut()
+     }
+ 
++    /// Adds diagnostic counts after a framebuffer-fetch draw expands successfully into triangles.
++    pub(crate) fn trace_fetch_split(&mut self, triangles: u64) {
++        if let Some(trace) = self.pass_trace() {
++            trace.fetch_split(triangles);
++        }
++    }
++
+     /// Begins the last segment's command buffer. The command buffer's first takes its pair of
+     /// timestamp queries from the device's pools and begins with the start timestamp, or, where
+     /// it gets none, counts it untimed.
+@@ -1467,7 +1474,7 @@ impl Building {
+         let command = recorder.next(&core.device)?;
+         if !self.started {
+             self.started = true;
+-            self.gpu.trace = crate::pass_trace::Trace::sample(&core.device);
++            self.gpu.trace = crate::pass_trace::Trace::sample(core);
+             self.stamps = core.stamps.take(&core.device, &core.counters);
+             match self.stamps {
+                 Some(pair) => times::write_start(&core.device, command, pair.pool, pair.first),
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 9e3da3ef894d521b1acac65e564edf9dae2107ef..389fa877102277756249995aea8eb5f570f5a557 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -2187,6 +2187,25 @@ pub(crate) struct EncoderLimits {
+ }
+ 
+ impl Core {
++    /// Which rasterization-order alias device creation enabled, if any. EXT and ARM are
++    /// interchangeable, and the floor prefers EXT when a driver lists both.
++    pub(crate) fn raster_order_alias(&self) -> &'static str {
++        let ext = self
++            .extensions
++            .iter()
++            .any(|name| name.as_c_str() == ash::ext::rasterization_order_attachment_access::NAME);
++        let arm = self
++            .extensions
++            .iter()
++            .any(|name| name.as_c_str() == ash::arm::rasterization_order_attachment_access::NAME);
++        match (ext, arm) {
++            (true, true) => "both",
++            (true, false) => "ext",
++            (false, true) => "arm",
++            (false, false) => "none",
++        }
++    }
++
+     /// The layout of a pipeline that reads set 3 where `inputs` ([`Core::inputs_layout`], which a
+     /// pipeline that reads it is made only beside: `crate::pipeline::reads_input_attachments`),
+     /// else of one that reads set 2 where `planes` ([`Core::planes_layout`], likewise:
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index b32bae6d5710b01851e358047f495a8a89b14242..39673929e01689f7891095ee44a120191424d0b4 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -178,14 +178,16 @@ pub const ATTACHMENT_READ_EXTENSIONS: &[&CStr] = &[
+ /// on every such read).
+ pub const TILE_IMAGE_EXTENSIONS: &[&CStr] = &[ash::ext::shader_tile_image::NAME];
+ 
+-/// The device extension of rasterization-order attachment access
+-/// (`VK_EXT_rasterization_order_attachment_access`): device creation enables it, with its colour
+-/// feature, where the device lists it and reports the feature. With it a subpass whose draws read
+-/// their colour attachments in place orders a fragment's read after every earlier fragment of the
+-/// same draw that covers its pixel, as Metal orders them in primitive order, in place of Vulkan's
+-/// order between draws alone.
+-pub const RASTER_ORDER_EXTENSIONS: &[&CStr] =
+-    &[ash::ext::rasterization_order_attachment_access::NAME];
++/// The alternative names of rasterization-order attachment access
++/// (`VK_EXT_rasterization_order_attachment_access` and its ARM alias). Device creation enables
++/// exactly one listed name, with its colour feature, where the device reports it. With the
++/// feature, a subpass whose draws read their colour attachments in place orders a fragment's read
++/// after every earlier fragment of the same draw that covers its pixel, as Metal orders them in
++/// primitive order, in place of Vulkan's order between draws alone.
++pub const RASTER_ORDER_EXTENSIONS: &[&CStr] = &[
++    ash::ext::rasterization_order_attachment_access::NAME,
++    ash::arm::rasterization_order_attachment_access::NAME,
++];
+ 
+ /// The device extension of a sampler's border colour through a view's component mapping
+ /// (`VK_EXT_border_color_swizzle`), after `VK_EXT_custom_border_color`, which it requires and of
+@@ -281,7 +283,9 @@ pub(crate) fn shader_extension(name: &CStr) -> Option<VkExtension> {
+         Some(VkExtension::KhrMaintenance8)
+     } else if name == ash::ext::line_rasterization::NAME {
+         Some(VkExtension::ExtLineRasterization)
+-    } else if name == ash::ext::rasterization_order_attachment_access::NAME {
++    } else if name == ash::ext::rasterization_order_attachment_access::NAME
++        || name == ash::arm::rasterization_order_attachment_access::NAME
++    {
+         Some(VkExtension::ExtRasterizationOrderAttachmentAccess)
+     } else if name == ash::ext::attachment_feedback_loop_layout::NAME {
+         Some(VkExtension::ExtAttachmentFeedbackLoopLayout)
+@@ -967,8 +971,8 @@ pub(crate) const TILE_IMAGE: &[Feature] = &[feature!(
+     tile_image.shader_tile_image_color_read_access => ShaderTileImageColorReadAccess
+ )];
+ 
+-/// The colour feature of `VK_EXT_rasterization_order_attachment_access`
+-/// ([`RASTER_ORDER_EXTENSIONS`]): enabled where the device lists the extension and reports it.
++/// The colour feature of rasterization-order attachment access
++/// ([`RASTER_ORDER_EXTENSIONS`]): enabled where the device lists either alias and reports it.
+ pub(crate) const RASTER_ORDER: &[Feature] = &[feature!(
+     raster_order.rasterization_order_color_attachment_access
+         => RasterizationOrderColorAttachmentAccess
+@@ -1518,7 +1522,7 @@ unsafe fn query(
+             listed(ash::ext::attachment_feedback_loop_dynamic_state::NAME);
+         let divisor_listed = listed(ash::khr::vertex_attribute_divisor::NAME)
+             || listed(ash::ext::vertex_attribute_divisor::NAME);
+-        let raster_order_listed = listed(ash::ext::rasterization_order_attachment_access::NAME);
++        let raster_order_listed = RASTER_ORDER_EXTENSIONS.iter().any(|&name| listed(name));
+         let border_swizzle_listed = listed(ash::ext::border_color_swizzle::NAME);
+         let linear_attachment_listed = listed(ash::nv::linear_color_attachment::NAME);
+         let fault_listed = listed(ash::ext::device_fault::NAME);
+@@ -1793,7 +1797,13 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+             *(feature.field)(&mut features) = vk::TRUE;
+         }
+     }
+-    let raster_order = RASTER_ORDER_EXTENSIONS.iter().all(|&name| listed(name))
++    // EXT and ARM are aliases, not extensions a device needs to list together. Prefer EXT where
++    // a driver advertises both, and enable one name only.
++    let raster_order_extension = RASTER_ORDER_EXTENSIONS
++        .iter()
++        .find(|&&extension| listed(extension))
++        .copied();
++    let raster_order = raster_order_extension.is_some()
+         && (RASTER_ORDER.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
+     if raster_order {
+         for feature in RASTER_ORDER {
+@@ -1872,7 +1882,7 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+                     .filter(|&&extension| listed(extension)),
+             )
+             .chain(ATTACHMENT_READ_EXTENSIONS.iter().filter(|_| feedback_loop))
+-            .chain(RASTER_ORDER_EXTENSIONS.iter().filter(|_| raster_order))
++            .chain(raster_order_extension.filter(|_| raster_order).iter())
+             .chain(BORDER_SWIZZLE_EXTENSIONS.iter().filter(|_| border_swizzle))
+             .chain(BARYCENTRIC_EXTENSIONS.iter().filter(|_| barycentric))
+             .chain(
+diff --git a/crates/metal2vulkan-runtime/src/pass_trace.rs b/crates/metal2vulkan-runtime/src/pass_trace.rs
+index 1c46ca3b25a1af7f3a2da5fe27b163d00d5fe13f..a88a9abe1e48b8c91e816672bcc4e60119b73d14 100644
+--- a/crates/metal2vulkan-runtime/src/pass_trace.rs
++++ b/crates/metal2vulkan-runtime/src/pass_trace.rs
+@@ -24,6 +24,9 @@ pub(crate) struct Trace {
+     pool: vk::QueryPool,
+     recording: u64,
+     pub(crate) committed: u64,
++    raster_order: &'static str,
++    fetch_split_draws: u64,
++    fetch_split_triangles: u64,
+     spans: Vec<Span>,
+     open: bool,
+     truncated: bool,
+@@ -42,10 +45,11 @@ fn sampled() -> bool {
+ }
+ 
+ impl Trace {
+-    pub(crate) fn sample(device: &ash::Device) -> Option<Box<Self>> {
++    pub(crate) fn sample(core: &Core) -> Option<Box<Self>> {
+         if !sampled() {
+             return None;
+         }
++        let device = &core.device;
+         let recording = times::host_time();
+         let info = vk::QueryPoolCreateInfo::default()
+             .query_type(vk::QueryType::TIMESTAMP)
+@@ -57,6 +61,9 @@ impl Trace {
+             pool,
+             recording,
+             committed: 0,
++            raster_order: core.raster_order_alias(),
++            fetch_split_draws: 0,
++            fetch_split_triangles: 0,
+             spans: Vec::new(),
+             open: false,
+             truncated: false,
+@@ -146,6 +153,12 @@ impl Trace {
+         }
+     }
+ 
++    /// Counts one source draw expanded into triangle draws by the no-raster-order fallback.
++    pub(crate) fn fetch_split(&mut self, triangles: u64) {
++        self.fetch_split_draws += 1;
++        self.fetch_split_triangles += triangles;
++    }
++
+     pub(crate) fn end(&mut self, device: &ash::Device, command: vk::CommandBuffer) {
+         if self.open {
+             times::write_end(
+@@ -175,8 +188,13 @@ impl Trace {
+         };
+         let _ = write!(
+             line,
+-            " truncated={} recording={} commit={} scheduled={scheduled} retiring={retiring}",
+-            self.truncated, self.recording, self.committed
++            " truncated={} recording={} commit={} scheduled={scheduled} retiring={retiring} raster_order={} fetch_split_draws={} fetch_split_triangles={}",
++            self.truncated,
++            self.recording,
++            self.committed,
++            self.raster_order,
++            self.fetch_split_draws,
++            self.fetch_split_triangles
+         );
+         for (i, s) in self.spans.iter().enumerate() {
+             let _ = write!(line, " {}@{}=", s.label, s.interrupts);
+@@ -211,10 +229,13 @@ impl Trace {
+ 
+ #[test]
+ fn completed_passes_do_not_need_calibration() {
+-    let trace = Trace {
++    let mut trace = Trace {
+         pool: vk::QueryPool::null(),
+         recording: 1,
+         committed: 2,
++        raster_order: "none",
++        fetch_split_draws: 0,
++        fetch_split_triangles: 0,
+         spans: vec![
+             Span {
+                 label: "R".into(),
+@@ -228,6 +249,8 @@ fn completed_passes_do_not_need_calibration() {
+         open: false,
+         truncated: false,
+     };
++    trace.fetch_split(3);
++    trace.fetch_split(5);
+     let duration = |first| match first {
+         0 => Some(42),
+         2 => None,
+@@ -236,7 +259,7 @@ fn completed_passes_do_not_need_calibration() {
+     let line = trace.line(Some(3), None, 100, duration).unwrap();
+     assert_eq!(
+         line,
+-        "m2v-passes start=? ns=? truncated=false recording=1 commit=2 scheduled=3 retiring=100 R@1=42 C@0=?"
++        "m2v-passes start=? ns=? truncated=false recording=1 commit=2 scheduled=3 retiring=100 raster_order=none fetch_split_draws=2 fetch_split_triangles=8 R@1=42 C@0=?"
+     );
+     let line = trace.line(Some(3), Some((4, 95)), 100, duration).unwrap();
+     assert!(line.starts_with("m2v-passes start=4 ns=91 "));
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index bc343ede4c00c6f2782ca76a3420c4579d916abf..32d476cf77df4cfee4f4c87785a29008dcda1974 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -4344,6 +4344,8 @@ impl RenderCommandEncoder {
+                         )?;
+                     }
+                     self.fetch_split_tail = true;
++                    self.building()
++                        .trace_fetch_split(u64::from(vertex_count / 3));
+                     return Ok(());
+                 }
+                 Call::Indexed {
+@@ -4372,6 +4374,8 @@ impl RenderCommandEncoder {
+                         )?;
+                     }
+                     self.fetch_split_tail = true;
++                    self.building()
++                        .trace_fetch_split(u64::from(index_count / 3));
+                     return Ok(());
+                 }
+                 _ => {}
+diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
+index c4695cacfb571671159accd2a21440a754e6e997..c7b32b73f902719ff15e850fb72f014ff210cbc9 100644
+--- a/crates/metal2vulkan-runtime/src/tests/floor.rs
++++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
+@@ -3013,6 +3013,12 @@ fn a_mali_g715_shaped_device_is_above_the_floor() {
+     assert!(!capabilities.robust_image_access2);
+     assert!(!capabilities.feedback_loop);
+     assert!(capabilities.raster_order);
++    assert!(capabilities
++        .extensions
++        .contains(&ash::ext::rasterization_order_attachment_access::NAME));
++    assert!(!capabilities
++        .extensions
++        .contains(&ash::arm::rasterization_order_attachment_access::NAME));
+     assert_eq!(capabilities.features.core.shader_clip_distance, vk::FALSE);
+     assert_eq!(
+         capabilities
+@@ -3031,3 +3037,47 @@ fn a_mali_g715_shaped_device_is_above_the_floor() {
+     );
+     assert_eq!(capabilities.features.robustness2.null_descriptor, vk::TRUE);
+ }
++
++/// The ARM name aliases the EXT feature structure and flags. Enable that single name when it is
++/// the one a device lists, and leave raster-order access disabled when its colour feature is false.
++#[test]
++fn arm_rasterization_order_alias_enables_only_when_its_color_feature_is_true() {
++    let arm = ash::arm::rasterization_order_attachment_access::NAME;
++    let ext = ash::ext::rasterization_order_attachment_access::NAME;
++
++    let mut device = at_the_floor();
++    device.extensions.push(arm.to_owned());
++    device
++        .features
++        .raster_order
++        .rasterization_order_color_attachment_access = vk::TRUE;
++    let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
++    assert!(capabilities.raster_order);
++    assert!(capabilities.extensions.contains(&arm));
++    assert!(!capabilities.extensions.contains(&ext));
++    let translator = crate::floor::shader_enables(&capabilities);
++    assert!(translator
++        .extensions
++        .contains(&metal2vulkan::device::VkExtension::ExtRasterizationOrderAttachmentAccess));
++    assert!(translator
++        .features
++        .contains(&metal2vulkan::device::VkFeature::RasterizationOrderColorAttachmentAccess));
++
++    let mut device = at_the_floor();
++    device.extensions.extend([arm.to_owned(), ext.to_owned()]);
++    device
++        .features
++        .raster_order
++        .rasterization_order_color_attachment_access = vk::TRUE;
++    let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
++    assert!(capabilities.raster_order);
++    assert!(capabilities.extensions.contains(&ext));
++    assert!(!capabilities.extensions.contains(&arm));
++
++    let mut device = at_the_floor();
++    device.extensions.push(arm.to_owned());
++    let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
++    assert!(!capabilities.raster_order);
++    assert!(!capabilities.extensions.contains(&arm));
++    assert!(!capabilities.extensions.contains(&ext));
++}
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index a09ecd6c0cf32812fdedcb564d6ac499d299a173..75f79275809e072091ec7256060b2693173fa731 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -496,7 +496,7 @@ const-value	metal2vulkan-runtime::floor::MAINTENANCE8	c"VK_KHR_maintenance8"
+ const-value	metal2vulkan-runtime::floor::MESH_EXTENSIONS	&[ash::ext::mesh_shader::NAME]
+ const-value	metal2vulkan-runtime::floor::OPTIONAL_EXTENSIONS	&[ash::ext::robustness2::NAME, ash::khr::shader_maximal_reconvergence::NAME, ash::khr::shader_subgroup_uniform_control_flow::NAME, ash::khr::shader_quad_control::NAME, ash::ext::fragment_shader_interlock::NAME, ash::ext::shader_stencil_export::NAME, ash::khr::portability_subset::NAME, ash::khr::vertex_attribute_divisor::NAME, ash::ext::vertex_attribute_divisor::NAME, ash::ext::external_memory_host::NAME, ash::khr::external_memory_fd::NAME, ash::ext::external_memory_dma_buf::NAME, ash::khr::external_memory_win32::NAME, ash::ext::queue_family_foreign::NAME, ash::ext::image_drm_format_modifier::NAME, ash::nv::linear_color_attachment::NAME, ash::ext::device_fault::NAME, ash::ext::pipeline_robustness::NAME, MAINTENANCE8, ash::ext::extended_dynamic_state::NAME, ash::ext::sample_locations::NAME]
+ const-value	metal2vulkan-runtime::floor::OPTIONAL_INSTANCE_EXTENSIONS	&[ash::khr::portability_enumeration::NAME]
+-const-value	metal2vulkan-runtime::floor::RASTER_ORDER_EXTENSIONS	&[ash::ext::rasterization_order_attachment_access::NAME]
++const-value	metal2vulkan-runtime::floor::RASTER_ORDER_EXTENSIONS	&[ash::ext::rasterization_order_attachment_access::NAME, ash::arm::rasterization_order_attachment_access::NAME]
+ const-value	metal2vulkan-runtime::floor::TILE_IMAGE_EXTENSIONS	&[ash::ext::shader_tile_image::NAME]
+ const-value	metal2vulkan-runtime::floor::TIME_DOMAINS	[vk::TimeDomainKHR::DEVICE, crate::times::HOST_DOMAIN]
+ const-value	metal2vulkan-runtime::floor::VERSION	vk::API_VERSION_1_3

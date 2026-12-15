@@ -4,9 +4,9 @@
 #
 #   * The Mac-made parts (camera provider, speaker driver, IPA installer, DNS bridge, location
 #     daemon and the Metal bundles) are taken from tiann/iDroid's own build of the same sources
-#     — the `ios` artifact of upstream run 49484410234 (commit cad26ed8) — instead of a Mac run
+#     — the `ios` artifact of upstream run 49529848001 (commit 834398f1) — instead of a Mac run
 #     of ours. A guard under "iOS parts (from upstream's build of the same sources)" fails the
-#     run loudly if the files those parts are built from ever differ from cad26ed8's, so a stale
+#     run loudly if the files those parts are built from ever differ from 834398f1's, so a stale
 #     artifact can never slip into an APK. The parts are then kept in this repository's own
 #     cache (key: the same sources' hash), so later builds need neither the network nor that
 #     artifact, which expires after a day.
@@ -142,7 +142,7 @@ jobs:
           key: android-signing-key-v2
 
       # The ios parts: from this repository's cache where they are kept, else tiann/iDroid's own
-      # build of the same sources (the ios artifact of upstream run 49484410234), kept here after.
+      # build of the same sources (the ios artifact of upstream run 49529848001), kept here after.
       # The key is the hash of everything those parts are made from, as apk.yml's ios-kept has it.
       - name: iOS parts key
         id: ioskey
@@ -165,21 +165,21 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           # Fail loudly rather than ship stale parts: the files these are built from must be
-          # cad26ed8's (upstream run 49484410234) exactly.
-          if ! git diff --quiet cad26ed8 HEAD -- guest site/idroid-logo.svg gpu/bundle \
+          # 834398f1's (upstream run 49529848001) exactly.
+          if ! git diff --quiet 834398f1 HEAD -- guest site/idroid-logo.svg gpu/bundle \
               gpu/patches/reims-vgpu gpu/sources.lock gpu/env.sh scripts/build-camera.sh \
               scripts/build-audio.sh scripts/build-installer.sh scripts/build-dns.sh \
               scripts/build-location.sh scripts/build-gpu.sh; then
-            echo "::error::the ios inputs changed since cad26ed8 (upstream run 49484410234):" \
+            echo "::error::the ios inputs changed since 834398f1 (upstream run 49529848001):" \
               "a Mac build of the new sources is needed before this APK can be built"
-            git diff --stat cad26ed8 HEAD -- guest site/idroid-logo.svg gpu/bundle \
+            git diff --stat 834398f1 HEAD -- guest site/idroid-logo.svg gpu/bundle \
               gpu/patches/reims-vgpu gpu/sources.lock gpu/env.sh scripts/build-camera.sh \
               scripts/build-audio.sh scripts/build-installer.sh scripts/build-dns.sh \
               scripts/build-location.sh scripts/build-gpu.sh
             exit 1
           fi
           mkdir -p build/ios
-          gh run download 49484410234 -R tiann/iDroid -n ios -D build/ios
+          gh run download 49529848001 -R tiann/iDroid -n ios -D build/ios
           test -f build/ios/ios.tar
       - uses: actions/cache/save@v6
         if: steps.kept.outputs.cache-hit != 'true'

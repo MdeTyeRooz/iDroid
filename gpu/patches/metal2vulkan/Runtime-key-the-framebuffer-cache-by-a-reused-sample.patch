@@ -1,0 +1,415 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: basic049 <198170029+basic049@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 17:33:54 +0800
+Subject: [PATCH] Runtime: key the framebuffer cache by a reused sampled view's
+ id
+
+A texture that reuses its image's own sampled view as its attachment view
+had no AttachmentView id, so the framebuffer cache skipped those passes,
+the most common single-level 2D colour targets among them. Give each
+image's sampled view an id in the same monotonic space as AttachmentView
+ids, carry it on an Attachment that reuses the view, and pass it to
+Laid.view_id so the cached framebuffer names and reuses that view.
+
+Evict a sampled view's cached framebuffers in Image::drop, before
+Free::Texture queues the view's destruction, so no cached framebuffer
+refers to a destroyed VkImageView. The sampled view remains owned by the
+image; it is not wrapped in an AttachmentView.
+
+Restore the words texture in tests/pass.rs and the target in
+tests/render_pass.rs to single-level 2D, now that their passes can keep
+using the framebuffer cache, and add cache-presence, cache-hit and
+eviction assertions.
+
+Verified with nightly-2026-11-03 and WinLibs MinGW:
+cargo check -p metal2vulkan-runtime --lib --tests (default) passed;
+the same with --cfg m2v_cpu_icd passed; decision tests 3 passed, labels
+tests 4 passed, render_pass:: 11 passed (including the cache unit tests),
+and tests::pass:: 3 passed. Device tests were compiled only, not run.
+
+Upstream-Status: Pending
+Signed-off-by: basic049 <198170029+basic049@users.noreply.github.com>
+---
+ .../metal2vulkan-runtime/src/render_pass.rs   | 19 +++++---
+ .../src/tests/attachment_views.rs             |  6 +++
+ crates/metal2vulkan-runtime/src/tests/pass.rs | 20 +++++----
+ .../src/tests/render_pass.rs                  | 37 ++++++++--------
+ crates/metal2vulkan-runtime/src/texture.rs    | 43 +++++++++++++++++--
+ 5 files changed, 88 insertions(+), 37 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
+index fe3b12727345150acf524e4d5183070327614a00..1b7bf23e52ced9945ad2b72bbf4aadfdd8947389 100644
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs
+@@ -500,7 +500,9 @@ struct Compat {
+ }
+ 
+ /// Key for a cached `VkFramebuffer`: compatible render pass object id, framebuffer dimensions,
+-/// and the monotonic ids of its [`AttachmentView`](crate::texture::AttachmentView) attachments.
++/// and the monotonic ids of its attachment views: their
++/// [`AttachmentView`](crate::texture::AttachmentView)s, or an image's sampled view where a pass
++/// reuses one as its attachment.
+ #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+ struct FbKey {
+     pass_id: u64,
+@@ -638,6 +640,12 @@ impl RenderPasses {
+         drop(evicted);
+     }
+ 
++    /// The number of framebuffers the device currently keeps, for a device test of the cache.
++    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++    pub(crate) fn cached_framebuffers(&self) -> usize {
++        lock(&self.framebuffers).entries.len()
++    }
++
+     /// Forgets every render pass object and cached framebuffer the device keeps: at its teardown,
+     /// as each holds the core.
+     pub(crate) fn clear(&self) {
+@@ -940,9 +948,10 @@ fn stencil_clear(t: &Target) -> u32 {
+ struct Laid {
+     described: Described,
+     view: vk::ImageView,
+-    /// The attachment view's id, where the view is one the texture can evict, and `None` where
+-    /// the texture keeps the view for its life (a resolve image's view, a stand-in view, or the
+-    /// texture's own sampled view reused as its attachment). A framebuffer is cached only where
++    /// The id the attachment's view takes in the attachment-view and sampled-view space: its
++    /// [`AttachmentView`](crate::texture::AttachmentView)'s id, or its image's sampled view id
++    /// where the pass reuses that view. `None` where the texture keeps the view for its life
++    /// without one (a resolve image's view, a stand-in view). A framebuffer is cached only where
+     /// every attachment has one.
+     view_id: Option<u64>,
+     clear: vk::ClearValue,
+@@ -970,7 +979,7 @@ fn color(t: &Target) -> Laid {
+             view_id: t
+                 .ycbcr
+                 .is_none()
+-                .then(|| a.held.as_ref().map(|h| h.id))
++                .then(|| a.held.as_ref().map(|h| h.id).or(a.sampled_view_id))
+                 .flatten(),
+             clear: t.clear,
+         },
+diff --git a/crates/metal2vulkan-runtime/src/tests/attachment_views.rs b/crates/metal2vulkan-runtime/src/tests/attachment_views.rs
+index 401c64c23a52f31f0bdefb5373a6cb7447b5ba65..6b1024f4fce3d2fff3132601711763101273f529 100644
+--- a/crates/metal2vulkan-runtime/src/tests/attachment_views.rs
++++ b/crates/metal2vulkan-runtime/src/tests/attachment_views.rs
+@@ -363,9 +363,15 @@ mod on_device {
+             );
+             // The cleared texel: half floats 0.5, 0.0, 0.0, 1.0.
+             let cleared = [0x00u8, 0x38, 0, 0, 0, 0, 0x00, 0x3c].repeat((SIDE * SIDE) as usize);
++            let cached = device.core().render_passes.cached_framebuffers();
+ 
+             run(name, &queue, &source, 0, 1);
+             let pass_views = u64::from(looped);
++            assert_eq!(
++                device.core().render_passes.cached_framebuffers(),
++                cached + usize::from(!looped),
++                "{name}: a legacy pass caches its framebuffer under the reused sampled view's id"
++            );
+             assert_eq!(
+                 counters.metrics().image_view_creates.count,
+                 creates + 1 + pass_views,
+diff --git a/crates/metal2vulkan-runtime/src/tests/pass.rs b/crates/metal2vulkan-runtime/src/tests/pass.rs
+index 1411fdd9a1494e40dfbf487c0dc9e55d73c6027b..eab99ef8b5528fcb68140d4f2c4e2e3c0164c215 100644
+--- a/crates/metal2vulkan-runtime/src/tests/pass.rs
++++ b/crates/metal2vulkan-runtime/src/tests/pass.rs
+@@ -18,7 +18,7 @@
+ //!   small level clears the whole level, its area rounded up to 32 pixels a side and cut to the
+ //!   level; a pass clears one slice of a 2D array, the other slices kept. A pass alone is one
+ //!   submission, three barriers (its two and the segment's end) and one pass, and copies no byte
+-//!   of the runtime's own. Each attachment's view is made once and kept with its texture, then
++//!   of the runtime's own. An attachment's own view is made once and kept with its texture, then
+ //!   freed with it. What Metal refuses is refused (a depth attachment of a colour format among
+ //!   it), what a pass does not build is a gap (a depth and a stencil attachment of two textures,
+ //!   and a clear depth past `[0, 1]` or NaN, among them), and either leaves the command buffer
+@@ -263,8 +263,8 @@ mod on_device {
+     /// alone is one submission, three barriers and one pass where an attachment moves (a
+     /// shader-read texture's), and one barrier, its command buffer's end, where every attachment
+     /// renders at home, colour targets made for rendering alone among them (they take an index and
+-    /// the attachment-read usages, and a pass that does not fetch does not move them); each view is
+-    /// made once and freed with its texture.
++    /// the attachment-read usages, and a pass that does not fetch does not move them); each
++    /// attachment's own view is made once and freed with its texture.
+     #[test]
+     fn every_device_clears_loads_and_stores_render_attachments() {
+         each_device(Label::RenderPasses, |name, _, device| {
+@@ -282,11 +282,9 @@ mod on_device {
+                 read_render,
+                 Some(4096),
+             );
+-            // A 2D array keeps its own attachment view; a single-level 2D target's is its own
+-            // sampled view, which would not add an attachment view to the count below.
+             let words = texture(
+                 &device,
+-                TextureType::Type2DArray,
++                TextureType::Type2D,
+                 PixelFormat::RGBA8Uint,
+                 [4, 2],
+                 1,
+@@ -361,10 +359,14 @@ mod on_device {
+                 (1, 3, 0, 1),
+                 "{name}: submissions, barriers, bytes copied, passes"
+             );
++            // The colours' and stencil's own views are new; the single-level 2D words target
++            // may reuse its sampled view on a legacy device and so add none.
++            let words_views = TextureObject::attachment_views(&words).len() as u64;
++            let expected_views = 2 + words_views;
+             assert_eq!(
+                 counters.gauges().attachment_views - views,
+-                3,
+-                "{name}: a view of each attachment"
++                expected_views,
++                "{name}: a view of each attachment that does not reuse its sampled view"
+             );
+             assert_eq!(read(&colors, 0, 0, 4), level0, "{name}: level 0 kept");
+             assert_eq!(
+@@ -420,7 +422,7 @@ mod on_device {
+             );
+             assert_eq!(
+                 counters.gauges().attachment_views - views,
+-                3,
++                expected_views,
+                 "{name}: views kept"
+             );
+             assert_eq!(
+diff --git a/crates/metal2vulkan-runtime/src/tests/render_pass.rs b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
+index e6e976161c6ec6e087b9316e787ce2d0d1f5f2cb..694b61804abdea0ba2f86e6bb20e6a89d25e431e 100644
+--- a/crates/metal2vulkan-runtime/src/tests/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
+@@ -181,15 +181,12 @@ fn the_device_keeps_the_last_sixty_four() {
+ mod on_device {
+     use crate::tests::command::on_device::{each_device, within};
+     use crate::tests::draw::on_device::{
+-        descriptor, examples, library as ll_library, pass, read, run, state, texels, vertices,
+-        Buffers, BLUE, SIDE,
++        descriptor, examples, library as ll_library, pass, read, run, state, target, texels,
++        vertices, Buffers, BLUE,
+     };
+     use crate::tests::labels::Label;
+     use crate::texture::TextureObject;
+-    use crate::{
+-        ClearColor, Error, PixelFormat, PrimitiveType, StorageMode, TextureDescriptor, TextureType,
+-        TextureUsage,
+-    };
++    use crate::{ClearColor, Error, PixelFormat, PrimitiveType, TextureUsage};
+     use metal2vulkan_devtools::engine_dir;
+ 
+     /// A device with the attachment feedback loop renders through dynamic rendering alone, so it
+@@ -206,23 +203,15 @@ mod on_device {
+         each_device(test, |name, _, device| {
+             let looped = device.core().feedback_loop;
+             let counters = device.counters();
++            let cached = device.core().render_passes.cached_framebuffers();
+             let drawn = state(name, &device, &d);
+             let mut buffers = Buffers::new(&device);
+             let (positions, colors) = vertices(&device, &mut buffers);
+-            // A single-level 2D target's attachment view is its own sampled view (view dedup),
+-            // which the framebuffer cache does not keep; an array keeps an attachment view of its
+-            // own, so this case still exercises the cached framebuffer path.
+-            let mut array = TextureDescriptor::new(
+-                TextureType::Type2DArray,
++            let color = target(
++                &device,
+                 PixelFormat::RGBA8Unorm,
+-                SIDE,
+-                SIDE,
++                TextureUsage::RENDER_TARGET,
+             );
+-            array.array_length = 2;
+-            array.usage = TextureUsage::RENDER_TARGET;
+-            array.storage_mode = StorageMode::Shared;
+-            let color = (device.new_texture_for_views(&array))
+-                .unwrap_or_else(|error| panic!("{name}: {error}"));
+             let queue = device.new_command_queue(4).expect("a queue");
+             let draw = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
+             let command_buffer = queue.command_buffer().expect("a command buffer");
+@@ -255,8 +244,17 @@ mod on_device {
+             assert_eq!(read(&color, 4), texels(|_, _| BLUE), "{name}");
+             drop(command_buffer);
+             // A cached framebuffer stays alive for reuse across passes until its attachment view's
+-            // texture drops.
++            // texture drops; a reused sampled view's entry is evicted when its image drops.
+             if !looped {
++                assert!(
++                    TextureObject::attachment_views(&color).is_empty(),
++                    "{name}: the single-level 2D target reuses its sampled view"
++                );
++                assert_eq!(
++                    device.core().render_passes.cached_framebuffers(),
++                    cached + 1,
++                    "{name}: the pass's framebuffer stays cached after its command buffer"
++                );
+                 let second = queue.command_buffer().expect("a second command buffer");
+                 let mut encoder = (second.render_command_encoder(&pass(&color, None)))
+                     .unwrap_or_else(|error| panic!("{name}: {error}"));
+@@ -276,6 +274,7 @@ mod on_device {
+             drop(color);
+             within("the framebuffer's free", || {
+                 counters.gauges().framebuffers == 0
++                    && device.core().render_passes.cached_framebuffers() == cached
+             });
+             // The render pass objects the device keeps go with it.
+             drop((drawn, buffers, positions, colors, queue));
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 2d26592de31d21e5147b9b9dac0e9b43e25038b8..4a4e8db86f039c085581e4724e51ee50e80f1193 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -435,9 +435,16 @@ impl ShadowView {
+ /// rendered into it, from that pass's begin (`crate::kept::ByKind::attachment_views`). A hold is
+ /// taken only under the list's lock, so a view the lock finds with the list's count alone is idle,
+ /// and stays idle while the lock is held. A texture whose own sampled view is its attachment view
+-/// has no such entry: its image holds that view (`TextureObject::attachment_view`).
++/// has no such entry: its image holds that view (`TextureObject::attachment_view`), and the view's
++/// id in this same space names the framebuffers cached for it until the image drops.
+ static NEXT_ATTACHMENT_VIEW_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+ 
++/// The next id for an attachment view or an image's sampled view: one space, so a cached
++/// framebuffer names and evicts both by the same number.
++fn next_view_id() -> u64 {
++    NEXT_ATTACHMENT_VIEW_ID.fetch_add(1, Ordering::Relaxed)
++}
++
+ pub(crate) struct AttachmentView {
+     pub(crate) id: u64,
+     level: u32,
+@@ -526,6 +533,11 @@ pub(crate) struct Attachment {
+     /// resolve image's view, or a texture's own sampled view reused as its attachment view, each
+     /// of which its texture keeps for its life.
+     pub(crate) held: Option<Arc<AttachmentView>>,
++    /// The id its image's sampled view takes where that view is this attachment's view
++    /// (`TextureObject::attachment_view`): the same id space as [`AttachmentView::id`], which a
++    /// cached framebuffer names and the image evicts on drop. `None` where the attachment uses
++    /// its own [`AttachmentView`] or a view the texture keeps without one.
++    pub(crate) sampled_view_id: Option<u64>,
+     pub(crate) image: vk::Image,
+     /// The level and first layer in the image.
+     pub(crate) level: u32,
+@@ -668,6 +680,10 @@ pub(crate) struct Image {
+     /// the view a draw reads an attachment through (`attachment_reads`), which a colour render
+     /// target not read has for that alone.
+     sampled: Option<vk::ImageView>,
++    /// The id the sampled view takes in the attachment views' id space, where it has one: a
++    /// render pass that reuses it as its attachment keys the cached framebuffer by this id, and
++    /// the image evicts that cache entry as it drops. `None` where the image has no sampled view.
++    sampled_id: Option<u64>,
+     /// The view of the storage-texture array's element, where shaders write it and the device
+     /// stores its format through a storage image without a format.
+     storage: Option<vk::ImageView>,
+@@ -1362,6 +1378,7 @@ impl Image {
+             backing,
+             bytes,
+             sampled: None,
++            sampled_id: None,
+             storage: None,
+             home: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+             attachment_reads: false,
+@@ -1395,6 +1412,11 @@ impl Drop for Image {
+         let released = (self.released.get_mut())
+             .unwrap_or_else(std::sync::PoisonError::into_inner)
+             .take();
++        // A framebuffer cached for the reused sampled view names this id: evict it before the
++        // reaper destroys the view in the `Free::Texture` below.
++        if let Some(id) = self.sampled_id {
++            self.core.render_passes.evict_views(&[id]);
++        }
+         let free = match self.shadow {
+             true => Free::Shadow {
+                 image: self.image,
+@@ -2099,6 +2121,7 @@ impl Device {
+             backing: Backing::Drawable,
+             bytes: 0,
+             sampled,
++            sampled_id: sampled.map(|_| next_view_id()),
+             storage,
+             home,
+             attachment_reads: false,
+@@ -2527,6 +2550,7 @@ impl Device {
+             backing,
+             bytes,
+             sampled,
++            sampled_id: sampled.map(|_| next_view_id()),
+             storage,
+             home,
+             attachment_reads,
+@@ -4903,6 +4927,7 @@ fn second_plane(
+         backing,
+         bytes,
+         sampled,
++        sampled_id: sampled.map(|_| next_view_id()),
+         storage: None,
+         home: plan.home,
+         attachment_reads: false,
+@@ -7634,6 +7659,7 @@ pub(crate) trait TextureObject {
+         let attachment = Attachment {
+             view,
+             held: None,
++            sampled_view_id: None,
+             image,
+             level: 0,
+             layer: 0,
+@@ -7824,7 +7850,9 @@ pub(crate) trait TextureObject {
+         // of the same image. The sampled view is the image's, which the texture holds for its
+         // life; the command buffer keeps the texture through this pass (`render_encoder::begin`),
+         // so the attachment needs no `AttachmentView` hold of its own, as a resolve image's view
+-        // needs none. Every other shape makes and keeps the view below.
++        // needs none. The sampled view has an id in the attachment views' id space, which the
++        // framebuffer cache names; the image evicts its cached framebuffers as it drops. Every
++        // other shape makes and keeps the view below.
+         let shares = SampledAsAttachment {
+             level,
+             slice,
+@@ -7850,9 +7878,13 @@ pub(crate) trait TextureObject {
+             let view = image
+                 .sampled
+                 .expect("the decision asked for a sampled view");
++            let view_id = image
++                .sampled_id
++                .expect("a sampled view has an id for the framebuffer cache");
+             return Ok(Attachment {
+                 view,
+                 held: None,
++                sampled_view_id: Some(view_id),
+                 image: image.image,
+                 level: 0,
+                 layer: 0,
+@@ -7912,7 +7944,7 @@ pub(crate) trait TextureObject {
+                 }?;
+                 core.counters.rise(Gauge::AttachmentViews);
+                 let held = Arc::new(AttachmentView {
+-                    id: NEXT_ATTACHMENT_VIEW_ID.fetch_add(1, Ordering::Relaxed),
++                    id: next_view_id(),
+                     level: level_in_image,
+                     layer: first,
+                     layers,
+@@ -7927,6 +7959,7 @@ pub(crate) trait TextureObject {
+         Ok(Attachment {
+             view: held.view,
+             held: Some(held),
++            sampled_view_id: None,
+             image: image.image,
+             level: level_in_image,
+             layer,
+@@ -8000,7 +8033,7 @@ pub(crate) trait TextureObject {
+                 }?;
+                 core.counters.rise(Gauge::AttachmentViews);
+                 let held = Arc::new(AttachmentView {
+-                    id: NEXT_ATTACHMENT_VIEW_ID.fetch_add(1, Ordering::Relaxed),
++                    id: next_view_id(),
+                     level,
+                     layer,
+                     layers,
+@@ -8015,6 +8048,7 @@ pub(crate) trait TextureObject {
+         Ok(Some(Attachment {
+             view: held.view,
+             held: Some(held),
++            sampled_view_id: None,
+             image: plane.image,
+             aspects: plane.aspects,
+             home: plane.home,
+@@ -9898,6 +9932,7 @@ impl Device {
+             backing: made.backing,
+             bytes: made.bytes,
+             sampled,
++            sampled_id: sampled.map(|_| next_view_id()),
+             storage,
+             home,
+             attachment_reads: looped || shadowing.is_some(),

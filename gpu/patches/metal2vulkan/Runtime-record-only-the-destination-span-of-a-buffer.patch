@@ -1,0 +1,341 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: basic049 <198170029+basic049@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 17:03:22 +0800
+Subject: [PATCH] Runtime: record only the destination span of a buffer copy or
+ fill
+
+A buffer-to-buffer copy or fill wrote its whole Shared buffer into the
+coherence recording. Record the bytes each writes instead: the copy's
+destination_offset..destination_offset+size and the fill's validated range.
+The destination's Shared block stays in wrote_blocks, and every other command
+keeps its whole-buffer recording.
+
+Reach flushing, the completion's flush then invalidate and shared-event
+visibility still use the same Ranges; only the written range narrows. Add
+Building::wrote_shared_buffer_span and use it at the two blit sites; the
+existing whole-buffer method calls it with 0..u64::MAX.
+
+Port tests/command_coherence_ranges.rs to the current Ranges::of signature and
+the matrix label table.
+
+Verified: cargo check (lib and tests), cargo check --tests with
+--cfg m2v_cpu_icd (the device test type-checks), cargo test -p
+metal2vulkan-runtime --lib (295 passed; the one_path scan failure is
+pre-existing in unmodified device.rs and render.rs). The device test itself
+needs a Vulkan device and was not run.
+
+Upstream-Status: Pending
+Signed-off-by: basic049 <198170029+basic049@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/blit.rs       |   8 +-
+ crates/metal2vulkan-runtime/src/coherence.rs  |   4 +-
+ crates/metal2vulkan-runtime/src/command.rs    |  19 +-
+ .../src/tests/command_coherence_ranges.rs     | 206 ++++++++++++++++++
+ .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
+ 5 files changed, 234 insertions(+), 4 deletions(-)
+ create mode 100644 crates/metal2vulkan-runtime/src/tests/command_coherence_ranges.rs
+
+diff --git a/crates/metal2vulkan-runtime/src/blit.rs b/crates/metal2vulkan-runtime/src/blit.rs
+index e693fd73814a1e0c4281234e515ad19bd1a7f2e8..2d61630073de77b6880eeb574739f5acf3cc6a95 100644
+--- a/crates/metal2vulkan-runtime/src/blit.rs
++++ b/crates/metal2vulkan-runtime/src/blit.rs
+@@ -653,7 +653,9 @@ impl BlitCommandEncoder {
+         if destination.is_shared() {
+             building.wrote_host();
+         }
+-        building.wrote_shared_buffer(destination);
++        // The copy writes only these bytes, including when overlapping regions are split into
++        // chunks. Keep the rest of the destination out of completion invalidation.
++        building.wrote_shared_buffer_span(destination, destination_offset, size);
+         let earlier = [memory_barrier(Reach::Commands)];
+         let between = [between()];
+         let written = [written()];
+@@ -981,7 +983,9 @@ impl BlitCommandEncoder {
+         if buffer.is_shared() {
+             building.wrote_host();
+         }
+-        building.wrote_shared_buffer(buffer);
++        // `offset` is in the Vulkan buffer; Shared coherence names bytes relative to the Metal
++        // buffer. The validated fill range may cover only a small part of it.
++        building.wrote_shared_buffer_span(buffer, offset - base, end - offset);
+         let earlier = [memory_barrier(Reach::Commands)];
+         let written = [written()];
+         let device = &core.device;
+diff --git a/crates/metal2vulkan-runtime/src/coherence.rs b/crates/metal2vulkan-runtime/src/coherence.rs
+index f5e2f878d46a57351402d399c655838cb602f417..c40971e4cc0b00be13c0e78713cf58b014b8a069 100644
+--- a/crates/metal2vulkan-runtime/src/coherence.rs
++++ b/crates/metal2vulkan-runtime/src/coherence.rs
+@@ -38,7 +38,9 @@
+ //! (`CommandBuffer::writes_unbound`), each texture over a Shared buffer in an image of its own
+ //! that it keeps. A texture over a Shared buffer counts as the whole buffer it lies over
+ //! (`TextureObject::shared_range`), not only its own bytes in it; one placed in a heap's block, as
+-//! its image's bytes there. A texture in an image of its own needs no rule of its own: the copy
++//! its image's bytes there. A buffer-to-buffer copy and a fill name only their destination
++//! bytes, widened to whole atoms; shader bindings and declarations still cover the whole buffer.
++//! A texture in an image of its own needs no rule of its own: the copy
+ //! back that brings its image to its buffer is owed only by a command of the command buffer that
+ //! wrote it, which names the texture, and is recorded in that command's segment, before the next
+ //! command that reaches the buffer or at the segment's end (`crate::over`). A range a command
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 4399c6e38b499fcf06924cc6bb3cc6ff45897bda..0bca94397b4fedfded0fcab7c909936e5ac365ae 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -2313,12 +2313,25 @@ impl Building {
+     /// host-coherent (`crate::coherence`). A buffer with no Shared block takes nothing: it has no
+     /// such range either.
+     pub(crate) fn wrote_shared_buffer(&mut self, buffer: &impl BufferObject) {
++        self.wrote_shared_buffer_span(buffer, 0, u64::MAX);
++    }
++
++    /// A command recorded may write `len` bytes of `buffer` at `offset`: the same as
++    /// [`wrote_shared_buffer`](Self::wrote_shared_buffer), with the range those bytes cover
++    /// instead of the whole buffer. Where a command is known to write only part of a Shared
++    /// buffer, this keeps the rest of its bytes out of the completion's invalidation.
++    pub(crate) fn wrote_shared_buffer_span(
++        &mut self,
++        buffer: &impl BufferObject,
++        offset: u64,
++        len: u64,
++    ) {
+         let Some(id) = buffer.shared_block() else {
+             return;
+         };
+         self.gpu.kept.wrote_blocks.insert(id);
+         if let Some(held) = self.coherence() {
+-            held.wrote(buffer.shared_range(held.atom));
++            held.wrote(buffer.shared_span(offset, len, held.atom));
+         }
+     }
+ 
+@@ -2943,3 +2956,7 @@ impl Drop for CbInner {
+         }
+     }
+ }
++
++#[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++#[path = "tests/command_coherence_ranges.rs"]
++mod coherence_range_tests;
+diff --git a/crates/metal2vulkan-runtime/src/tests/command_coherence_ranges.rs b/crates/metal2vulkan-runtime/src/tests/command_coherence_ranges.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2f8591804f0e56d741e9a59fa9f37714f367c6aa
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/tests/command_coherence_ranges.rs
+@@ -0,0 +1,206 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++//! Child of `command`, so it can attach recording metadata on a coherent CPU ICD too. The
++//! Vulkan allocations keep their real memory type; this does not emulate non-coherent hardware.
++
++use super::CommandBuffer;
++use crate::coherence::{self, Coherence, Point, Ranges};
++use crate::tests::command::on_device::{each_device, finished, viewed, within};
++use crate::tests::labels::Label;
++use crate::tests::layouts::{coherence_calls, Recording};
++use crate::MemoryClass;
++
++#[test]
++fn partial_buffer_blits_settle_only_changed_atoms() {
++    let _recording = Recording::start();
++    each_device(Label::PartialBlitCoherence, |name, runtime, device| {
++        let (_, instance) = runtime.raw();
++        const BASE: u64 = 256;
++        const LEN: u64 = 1024 * 1024;
++        let core = device.core();
++        let physical = device.raw().physical_device;
++        // SAFETY: the physical device belongs to this instance.
++        let (memory, properties) = unsafe {
++            (
++                instance.get_physical_device_memory_properties(physical),
++                instance.get_physical_device_properties(physical),
++            )
++        };
++        let atom = properties.limits.non_coherent_atom_size;
++        let coherence = Coherence::of(&viewed(memory), device.memory_types(), atom)
++            .expect("the viewed Shared type is non-coherent");
++        let block = device
++            .take_block(MemoryClass::Shared, LEN + 4096)
++            .expect("a block");
++        let buffer = device
++            .new_buffer(block.id, BASE, LEN, Some(0))
++            .expect("a buffer");
++        let source_block = device
++            .take_block(MemoryClass::Shared, 4096)
++            .expect("a source block");
++        let source = device
++            .new_buffer(source_block.id, 128, 2048, Some(0))
++            .expect("a source");
++        let queue = device.new_command_queue(4).expect("a queue");
++        let held = device.block(block.id).expect("the held block");
++        let mapped_memory = held.memory.device_memory();
++        let limit = held.memory.base() + held.memory.len;
++        let origin = block.offset + BASE;
++        settled(&device);
++        // Fill, end-of-buffer fill, buffer copy, overlapping alias copy, empty fill and empty
++        // copy. The alias is a distinct Metal buffer over the same bytes, as the API permits.
++        let alias = device
++            .new_buffer(block.id, BASE, LEN, None)
++            .expect("an alias");
++        for (kind, start, len) in [
++            (0, 132, 516),
++            (0, LEN - 68, 64),
++            (1, 132, 516),
++            (2, 4, 128),
++            (0, 64, 0),
++            (1, 64, 0),
++        ] {
++            let mut expected: Vec<u8> = (0..LEN).map(|i| (i as u8).wrapping_mul(7)).collect();
++            let source_bytes: Vec<u8> = (0..2048).map(|i| (i as u8).wrapping_add(19)).collect();
++            // SAFETY: no GPU work reaches either buffer and the slices are their full lengths.
++            unsafe {
++                std::ptr::copy_nonoverlapping(
++                    expected.as_ptr(),
++                    buffer.contents().unwrap().as_ptr(),
++                    expected.len(),
++                );
++                std::ptr::copy_nonoverlapping(
++                    source_bytes.as_ptr(),
++                    source.contents().unwrap().as_ptr(),
++                    source_bytes.len(),
++                );
++            }
++            let cb: CommandBuffer = queue.command_buffer().expect("a command buffer");
++            cb.building(|building| {
++                // Real non-coherent devices already have it. On coherent devices, exercise the
++                // same production recording path and explicitly perform its calls below.
++                if building.gpu.coherence.is_none() {
++                    building.gpu.coherence = Some(coherence.recording());
++                }
++                Ok(())
++            })
++            .expect("recording metadata");
++            let mut encoder = cb.blit_command_encoder().expect("a blit encoder");
++            match kind {
++                0 => {
++                    let filled = encoder.fill_buffer(&buffer, start..start + len, 0x5a);
++                    if len == 0 {
++                        assert!(matches!(
++                            filled,
++                            Err(crate::Error::Refused(crate::Refusal::FillRange { .. }))
++                        ));
++                    } else {
++                        filled.expect("a fill");
++                    }
++                    expected[start as usize..(start + len) as usize].fill(0x5a);
++                }
++                1 => {
++                    encoder
++                        .copy_from_buffer_to_buffer(&source, 20, &buffer, start, len)
++                        .expect("a copy");
++                    expected[start as usize..(start + len) as usize]
++                        .copy_from_slice(&source_bytes[20..(20 + len) as usize]);
++                }
++                _ => {
++                    encoder
++                        .copy_from_buffer_to_buffer(&buffer, 0, &alias, start, len)
++                        .expect("an overlapping alias copy");
++                    expected.copy_within(0..len as usize, start as usize);
++                }
++            }
++            encoder.end_encoding();
++            let ranges = cb
++                .building(|building| {
++                    let recorded = building.gpu.coherence.as_ref().expect("coherence metadata");
++                    Ok(Ranges::of(
++                        &building.gpu.kept,
++                        &building.gpu.blocks,
++                        &building.gpu.read_blocks,
++                        &recorded.writes,
++                        building.writes_unbound,
++                        atom,
++                    )
++                    .unwrap_or_default())
++                })
++                .expect("the recorded ranges");
++            let expected_range =
++                coherence::Range::widened(mapped_memory, origin + start, len, limit, atom);
++            assert_eq!(
++                ranges.written,
++                expected_range.into_iter().collect::<Vec<_>>(),
++                "{name}: kind {kind}, {start}+{len}"
++            );
++            // Reaching a buffer still flushes its full range before submission; narrowing the
++            // completion write set must not narrow the host-to-GPU visibility guarantee.
++            if len != 0 {
++                let whole =
++                    coherence::Range::widened(mapped_memory, origin, LEN, limit, atom).unwrap();
++                assert!(
++                    ranges.reached.contains(&whole),
++                    "{name}: full destination reach"
++                );
++            }
++            coherence.flush(core, Point::Reach, &ranges.reached);
++            cb.commit().expect("a commit");
++            finished(name, &cb);
++            settled(&device);
++            let before = device.counters().metrics();
++            let calls_before =
++                coherence_calls(core.device.handle()).expect("recorded Vulkan calls");
++            coherence.settle(core, Point::Retirement, &ranges.written);
++            let after = device.counters().metrics();
++            let calls_after = coherence_calls(core.device.handle()).expect("recorded Vulkan calls");
++            let bytes = if len == 0 {
++                0
++            } else {
++                (origin + start + len).next_multiple_of(atom) - (origin + start) / atom * atom
++            };
++            let call = u64::from(len != 0);
++            assert_eq!(
++                [
++                    calls_after[0] - calls_before[0],
++                    calls_after[1] - calls_before[1],
++                    calls_after[2] - calls_before[2],
++                    calls_after[3] - calls_before[3],
++                ],
++                [call, bytes, call, bytes],
++                "{name}: actual Vulkan ranges"
++            );
++            assert_eq!(
++                after.shared_retire_flushed_bytes - before.shared_retire_flushed_bytes,
++                bytes
++            );
++            assert_eq!(
++                after.shared_invalidated_bytes - before.shared_invalidated_bytes,
++                bytes
++            );
++            assert_eq!(
++                after.shared_coherence_failures,
++                before.shared_coherence_failures
++            );
++            // SAFETY: completed work was settled and the mapping contains LEN bytes.
++            let actual = unsafe {
++                std::slice::from_raw_parts(buffer.contents().unwrap().as_ptr(), LEN as usize)
++            };
++            assert_eq!(
++                actual, expected,
++                "{name}: written and untouched bytes, kind {kind}"
++            );
++            println!("partial_blit_coherence: {name}: kind={kind} buffer={LEN} changed={len} settled={bytes}");
++        }
++    });
++}
++
++fn settled(device: &crate::Device) {
++    within("free units before counting coherence calls", || {
++        let pool = &device.core().pool;
++        pool.stocked(MemoryClass::Private) && pool.stocked(MemoryClass::Shared)
++    });
++    within("the pipeline cache before counting coherence calls", || {
++        device.core().caches.is_seeded()
++    });
++}
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 7713735d6d0ca04fd8a2f563a4a3842854f9ab11..fc17359cc9976e5ecf5a3974e12b3b45184563ce 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -774,6 +774,7 @@ labels! {
+     OwnCommandBuffers = "own_command_buffers",
+     OwnImageMoves = "own_image_moves",
+     OwnThreadWaits = "own_thread_waits",
++    PartialBlitCoherence = "partial_blit_coherence",
+     PassCountsAlphaPlane = "pass_counts_alpha_plane",
+     PassCountsAlphaPlaneUnread = "pass_counts_alpha_plane_unread",
+     PassCountsCopyFirst = "pass_counts_copy_first",

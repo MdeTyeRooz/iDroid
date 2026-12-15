@@ -1,0 +1,667 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: basic049 <198170029+basic049@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 17:07:47 +0800
+Subject: [PATCH] Runtime: reuse a single-level 2D colour texture's sampled
+ view as its attachment view
+
+A single-level, single-layer 2D colour texture on a device without the
+attachment feedback loop gives its sampled view and its render pass
+attachment view the same image, format, aspect, swizzle, subresources and
+usage. Make one VkImageView serve both: attachment_view returns the
+image's own sampled view, which the texture holds for its life, instead
+of creating and caching a second AttachmentView. Every other shape keeps
+the existing path: a view of another image, arrays, cubes, 3D and
+multisampled textures, multiple levels or slices, word or extended
+formats with their own view usage, non-identity components, and devices
+with the feedback loop.
+
+A reused view has no AttachmentView id, so framebuffer cache keys that
+need one skip caching those passes. The current framebuffer cache and
+pass tests use a 2D array where they need the texture's own attachment
+view.
+
+Verified with nightly-2026-11-03 and WinLibs MinGW:
+cargo test -p metal2vulkan-runtime --lib tests::attachment_views::decision
+passes (3 tests); tests::labels:: passes (4 tests); cargo check -p
+metal2vulkan-runtime --lib --tests with --cfg m2v_cpu_icd compiles. The
+on-device tests were compiled only, not run.
+
+Upstream-Status: Pending
+Signed-off-by: basic049 <198170029+basic049@users.noreply.github.com>
+---
+ .../src/render_encoder.rs                     |   5 +-
+ .../metal2vulkan-runtime/src/render_pass.rs   |   4 +
+ .../src/tests/attachment_views.rs             | 230 +++++++++++++++++-
+ .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
+ crates/metal2vulkan-runtime/src/tests/pass.rs |   4 +-
+ .../src/tests/render_pass.rs                  |  24 +-
+ crates/metal2vulkan-runtime/src/texture.rs    | 172 ++++++++++++-
+ 7 files changed, 425 insertions(+), 15 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 32d476cf77df4cfee4f4c87785a29008dcda1974..5de0844186522ed2f633ed66b7b646971875ff16 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1330,8 +1330,9 @@ fn begin(
+             .chain(resolves().map(|r| Reached::Texture(TextureObject::object(&r.texture))))
+             .map(|reached| (reached, Access::ReadWrite))
+     };
+-    // Each attachment's texture, and its view, which the texture evicts only once no command
+-    // buffer keeps it. A stencil target that `targets` skips shares the depth target's view.
++    // Each attachment's texture (which holds a reused sampled view) and its evictable view,
++    // which the texture evicts only once no command buffer keeps it. A stencil target that
++    // `targets` skips shares the depth target's view.
+     for t in pass.targets() {
+         building.keep_texture(&t.texture);
+         building.hold_attachment_view(&t.attachment);
+diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
+index 77f6959e1ebd503afb785ebbd2ff16a5c4a4e7e0..fe3b12727345150acf524e4d5183070327614a00 100644
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs
+@@ -940,6 +940,10 @@ fn stencil_clear(t: &Target) -> u32 {
+ struct Laid {
+     described: Described,
+     view: vk::ImageView,
++    /// The attachment view's id, where the view is one the texture can evict, and `None` where
++    /// the texture keeps the view for its life (a resolve image's view, a stand-in view, or the
++    /// texture's own sampled view reused as its attachment). A framebuffer is cached only where
++    /// every attachment has one.
+     view_id: Option<u64>,
+     clear: vk::ClearValue,
+ }
+diff --git a/crates/metal2vulkan-runtime/src/tests/attachment_views.rs b/crates/metal2vulkan-runtime/src/tests/attachment_views.rs
+index 26b552cdfa9c24dcd87e504af198d5ef0de3e41f..401c64c23a52f31f0bdefb5373a6cb7447b5ba65 100644
+--- a/crates/metal2vulkan-runtime/src/tests/attachment_views.rs
++++ b/crates/metal2vulkan-runtime/src/tests/attachment_views.rs
+@@ -2,6 +2,8 @@
+ //! into, made at the first such pass and kept within a bound of the texture's own, past which a
+ //! new view first evicts the least recently rendered one no command buffer holds.
+ //!
++//! - The decision that a single-level, single-layer 2D colour texture's own sampled view is its
++//!   attachment view: every shape but that one keeps its own attachment view.
+ //! - Under a device cfg, on every device of the cfg's kind: a cube's six faces rendered one by
+ //!   one, then all six layered, keep seven views, the cube's bound, and the same seven passes
+ //!   again make none; the views go with the cube.
+@@ -9,16 +11,137 @@
+ //!   five views, its bound, the most recently rendered. The first view, held by a command buffer
+ //!   in flight (its pass ran, and it waits at an event), stays through every eviction past the
+ //!   bound, and once that command buffer retires the next new view takes its place.
++//! - On a device without the attachment feedback loop, a single-level 2D colour texture's render
++//!   pass creates no attachment view past its own sampled view: `image_view_creates` rises once
++//!   at its make and never at a pass, and its clear and a draw sampling it both read back right.
+ 
++mod decision {
++    use crate::texture::{identity_components, shares_sampled_view, SampledAsAttachment};
++    use crate::TextureType;
++    use ash::vk;
++
++    /// The facts of a single-level, single-layer 2D colour texture that shares its sampled view:
++    /// every field is one the decision requires.
++    fn reusable() -> SampledAsAttachment {
++        SampledAsAttachment {
++            level: 0,
++            slice: 0,
++            plane: None,
++            layers: 1,
++            texture_type: TextureType::Type2D,
++            sample_count: 1,
++            levels: 1,
++            array_length: 1,
++            depth: 1,
++            own_image: true,
++            format_matches: true,
++            color: true,
++            sampled: true,
++            identity: true,
++            sampled_usage: true,
++            attachment_usage: true,
++            legacy: true,
++        }
++    }
++
++    /// A single-level, single-layer 2D colour render target with an own sampled view shares it
++    /// with its attachment.
++    #[test]
++    fn a_single_level_2d_colour_target_shares_its_sampled_view() {
++        assert!(shares_sampled_view(&reusable()));
++    }
++
++    /// Each fact the decision requires is checked on its own: one that differs keeps the
++    /// texture's own attachment view.
++    #[test]
++    fn each_shape_that_differs_keeps_its_own_attachment_view() {
++        let mut cases: Vec<(&str, SampledAsAttachment)> = Vec::new();
++        let mut add = |name: &'static str, change: fn(&mut SampledAsAttachment)| {
++            let mut facts = reusable();
++            change(&mut facts);
++            cases.push((name, facts));
++        };
++        add("a level past 0", |f| f.level = 1);
++        add("a slice past 0", |f| f.slice = 1);
++        add("a depth plane", |f| f.plane = Some(0));
++        add("more than one layer", |f| f.layers = 2);
++        add("a 2D array", |f| f.texture_type = TextureType::Type2DArray);
++        add("a cube", |f| f.texture_type = TextureType::Cube);
++        add("a cube array", |f| f.texture_type = TextureType::CubeArray);
++        add("a 3D texture", |f| f.texture_type = TextureType::Type3D);
++        add("a multisample 2D texture", |f| {
++            f.texture_type = TextureType::Type2DMultisample;
++            f.sample_count = 4;
++        });
++        add("a multisample count", |f| f.sample_count = 4);
++        add("more than one level", |f| f.levels = 2);
++        add("an array length past 1", |f| f.array_length = 2);
++        add("a depth past 1", |f| f.depth = 2);
++        add("a view of another texture's image", |f| f.own_image = false);
++        add("a format that is not the texture's", |f| {
++            f.format_matches = false
++        });
++        add("a depth or stencil aspect", |f| f.color = false);
++        add("no sampled view", |f| f.sampled = false);
++        add("a non-identity sampled swizzle", |f| f.identity = false);
++        add("a sampled view with its own usage", |f| {
++            f.sampled_usage = false
++        });
++        add("an attachment view with its own usage", |f| {
++            f.attachment_usage = false
++        });
++        add("a device with the attachment feedback loop", |f| {
++            f.legacy = false
++        });
++        for (name, facts) in cases {
++            assert!(
++                !shares_sampled_view(&facts),
++                "{name}: the sampled view is not the attachment view"
++            );
++        }
++    }
++
++    /// The identity swizzle is each component from itself: `IDENTITY` or its own channel. The
++    /// sampled view `components` builds for an identity mapping is `R, G, B, A`; the attachment
++    /// view's is the all-`IDENTITY` default. Both are identity; a swizzle, zero or one is not.
++    #[test]
++    fn identity_accepts_either_spelling_and_refuses_a_swizzle() {
++        use vk::ComponentSwizzle as S;
++        let mapping = |r, g, b, a| vk::ComponentMapping { r, g, b, a };
++        assert!(identity_components(vk::ComponentMapping::default()));
++        assert!(identity_components(mapping(S::R, S::G, S::B, S::A)));
++        assert!(identity_components(mapping(
++            S::IDENTITY,
++            S::G,
++            S::B,
++            S::IDENTITY
++        )));
++        for (at, components) in [
++            mapping(S::R, S::R, S::B, S::A),
++            mapping(S::G, S::G, S::B, S::A),
++            mapping(S::R, S::G, S::B, S::B),
++            mapping(S::R, S::G, S::B, S::ZERO),
++            mapping(S::R, S::G, S::B, S::ONE),
++        ]
++        .into_iter()
++        .enumerate()
++        {
++            assert!(!identity_components(components), "case {at}");
++        }
++    }
++}
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+ mod on_device {
+     use crate::tests::command::on_device::{each_device, finished, shared_event, within, PATIENCE};
++    use crate::tests::draw::on_device::{
++        descriptor, examples, pass, read, target as draw_target, vertices, Buffers, CONSTEXPR, SIDE,
++    };
+     use crate::tests::labels::Label;
+     use crate::texture::TextureObject;
+     use crate::{
+-        ClearColor, CommandBuffer, CommandQueue, Device, IndexClass, LoadAction, PixelFormat,
+-        RenderPassDescriptor, StorageMode, StoreAction, Texture, TextureDescriptor, TextureType,
+-        TextureUsage,
++        ClearColor, CommandBuffer, CommandQueue, Device, Error, IndexClass, LoadAction,
++        NumberedSampler, PixelFormat, PrimitiveType, RenderPassDescriptor, StorageMode,
++        StoreAction, Texture, TextureDescriptor, TextureType, TextureUsage,
+     };
+ 
+     /// A 4x4 `R8Unorm` render target of one level, of `texture_type` and `array_length`, at
+@@ -191,4 +314,105 @@ mod on_device {
+             drop((queue, other, device));
+         });
+     }
++
++    /// On a device without the attachment feedback loop, a single-level 2D colour texture's own
++    /// sampled view is its render pass attachment view: making it creates one image view, and
++    /// neither a clear pass nor a draw's pass creates another. The clear lands in the texture and
++    /// a draw sampling the same view reads it back. A device with the loop keeps its own
++    /// attachment view for each pass, so its counts rise by one per pass.
++    #[test]
++    fn every_device_reuses_a_single_level_2d_targets_sampled_view_as_its_attachment() {
++        let Some(library) = examples() else {
++            return;
++        };
++        let d = descriptor(&library, "sampled_fragment", PixelFormat::RGBA16Float);
++        each_device(Label::AttachmentViewReuse, |name, _, device| {
++            let looped = device.core().feedback_loop;
++            for (class, first) in [(IndexClass::Texture, 4096), (IndexClass::Sampler, 1)] {
++                (device.grant_indices(class, first, 4))
++                    .unwrap_or_else(|error| panic!("{name}: {error}"));
++            }
++            let state = (device.new_render_pipeline_state(&d, |samplers| {
++                assert!(
++                    matches!(samplers, [NumberedSampler::Constexpr(_)]),
++                    "{name}: {samplers:?}"
++                );
++                Ok(vec![CONSTEXPR])
++            }))
++            .unwrap_or_else(|error| panic!("{name}: {error}"));
++            (state.finish_pipeline()).unwrap_or_else(|error| panic!("{name}: finished: {error}"));
++            let queue = device.new_command_queue(4).expect("a queue");
++            let output = draw_target(
++                &device,
++                PixelFormat::RGBA16Float,
++                TextureUsage::RENDER_TARGET,
++            );
++            let counters = device.counters();
++            let creates = counters.metrics().image_view_creates.count;
++            let attachment_views = counters.gauges().attachment_views;
++            let mut sd =
++                TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA16Float, SIDE, SIDE);
++            sd.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
++            sd.storage_mode = StorageMode::Shared;
++            let source = (device.new_texture(&sd, Some(4096)))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            assert_eq!(
++                counters.metrics().image_view_creates.count,
++                creates + 1,
++                "{name}: the texture's make creates its sampled view alone"
++            );
++            // The cleared texel: half floats 0.5, 0.0, 0.0, 1.0.
++            let cleared = [0x00u8, 0x38, 0, 0, 0, 0, 0x00, 0x3c].repeat((SIDE * SIDE) as usize);
++
++            run(name, &queue, &source, 0, 1);
++            let pass_views = u64::from(looped);
++            assert_eq!(
++                counters.metrics().image_view_creates.count,
++                creates + 1 + pass_views,
++                "{name}: a legacy pass makes no view for a target that shares its sampled view"
++            );
++            assert_eq!(
++                counters.gauges().attachment_views,
++                attachment_views + pass_views,
++                "{name}: a legacy pass keeps no attachment view for it"
++            );
++            assert_eq!(
++                read(&source, 8),
++                cleared,
++                "{name}: the clear landed in the texture"
++            );
++
++            let mut buffers = Buffers::new(&device);
++            let (positions, colors) = vertices(&device, &mut buffers);
++            let command_buffer = queue.command_buffer().expect("a command buffer");
++            let mut encoder = (command_buffer.render_command_encoder(&pass(&output, None)))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let draw = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
++            draw(encoder.set_render_pipeline_state(&state));
++            draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
++            draw(encoder.set_vertex_buffer(Some(&colors), 0, 1));
++            draw(encoder.set_fragment_texture(Some(&source), 0));
++            draw(encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
++            encoder.end_encoding();
++            command_buffer.commit().expect("a commit");
++            finished(name, &command_buffer);
++            assert_eq!(command_buffer.error(), None, "{name}");
++
++            assert_eq!(
++                counters.metrics().image_view_creates.count,
++                creates + 1 + 2 * pass_views,
++                "{name}: the draw's pass makes no view for the target that shares its sampled view"
++            );
++            assert_eq!(
++                counters.gauges().attachment_views,
++                attachment_views + 2 * pass_views,
++                "{name}: the draw's pass keeps no attachment view for it"
++            );
++            assert_eq!(
++                read(&output, 8),
++                cleared,
++                "{name}: sampling the shared view read back the cleared texels"
++            );
++        });
++    }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index fc17359cc9976e5ecf5a3974e12b3b45184563ce..4bb6db8295adb78cbb8fbc7fe556ebd6622420e3 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -133,6 +133,7 @@ labels! {
+     AttachmentClear = "attachment_clear",
+     AttachmentLevels = "attachment_levels",
+     AttachmentReads = "attachment_reads",
++    AttachmentViewReuse = "attachment_view_reuse",
+     AttachmentViewsArray = "attachment_views_array",
+     AttachmentViewsCube = "attachment_views_cube",
+     BarrierCount = "barrier_count",
+diff --git a/crates/metal2vulkan-runtime/src/tests/pass.rs b/crates/metal2vulkan-runtime/src/tests/pass.rs
+index 03336f0e7e7fa82470cf54e54259fd46af0bf529..1411fdd9a1494e40dfbf487c0dc9e55d73c6027b 100644
+--- a/crates/metal2vulkan-runtime/src/tests/pass.rs
++++ b/crates/metal2vulkan-runtime/src/tests/pass.rs
+@@ -282,9 +282,11 @@ mod on_device {
+                 read_render,
+                 Some(4096),
+             );
++            // A 2D array keeps its own attachment view; a single-level 2D target's is its own
++            // sampled view, which would not add an attachment view to the count below.
+             let words = texture(
+                 &device,
+-                TextureType::Type2D,
++                TextureType::Type2DArray,
+                 PixelFormat::RGBA8Uint,
+                 [4, 2],
+                 1,
+diff --git a/crates/metal2vulkan-runtime/src/tests/render_pass.rs b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
+index 1b2cddd1e4374160652a163031d67476e67632ce..e6e976161c6ec6e087b9316e787ce2d0d1f5f2cb 100644
+--- a/crates/metal2vulkan-runtime/src/tests/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
+@@ -181,12 +181,15 @@ fn the_device_keeps_the_last_sixty_four() {
+ mod on_device {
+     use crate::tests::command::on_device::{each_device, within};
+     use crate::tests::draw::on_device::{
+-        descriptor, examples, library as ll_library, pass, read, run, state, target, texels,
+-        vertices, Buffers, BLUE,
++        descriptor, examples, library as ll_library, pass, read, run, state, texels, vertices,
++        Buffers, BLUE, SIDE,
+     };
+     use crate::tests::labels::Label;
+     use crate::texture::TextureObject;
+-    use crate::{ClearColor, Error, PixelFormat, PrimitiveType, TextureUsage};
++    use crate::{
++        ClearColor, Error, PixelFormat, PrimitiveType, StorageMode, TextureDescriptor, TextureType,
++        TextureUsage,
++    };
+     use metal2vulkan_devtools::engine_dir;
+ 
+     /// A device with the attachment feedback loop renders through dynamic rendering alone, so it
+@@ -206,11 +209,20 @@ mod on_device {
+             let drawn = state(name, &device, &d);
+             let mut buffers = Buffers::new(&device);
+             let (positions, colors) = vertices(&device, &mut buffers);
+-            let color = target(
+-                &device,
++            // A single-level 2D target's attachment view is its own sampled view (view dedup),
++            // which the framebuffer cache does not keep; an array keeps an attachment view of its
++            // own, so this case still exercises the cached framebuffer path.
++            let mut array = TextureDescriptor::new(
++                TextureType::Type2DArray,
+                 PixelFormat::RGBA8Unorm,
+-                TextureUsage::RENDER_TARGET,
++                SIDE,
++                SIDE,
+             );
++            array.array_length = 2;
++            array.usage = TextureUsage::RENDER_TARGET;
++            array.storage_mode = StorageMode::Shared;
++            let color = (device.new_texture_for_views(&array))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
+             let queue = device.new_command_queue(4).expect("a queue");
+             let draw = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
+             let command_buffer = queue.command_buffer().expect("a command buffer");
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 4b5e777e292009aa54c5a8edcc4f14db205ad43f..2d26592de31d21e5147b9b9dac0e9b43e25038b8 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -243,6 +243,13 @@ pub(crate) struct TextureInner {
+     /// for its views' storage ([`Plan`]'s `extended`) (`VkImageViewUsageCreateInfo`): the image's
+     /// that the format's features hold. `None` where its views take the image's.
+     views_usage: Option<vk::ImageUsageFlags>,
++    /// What its image's sampled view takes, for [`TextureObject::attachment_view`]'s reuse of it
++    /// as a render pass attachment view: whether it takes the image's usage alone (no
++    /// `VkImageViewUsageCreateInfo`), whether its components are the identity swizzle, and
++    /// whether it selects the colour aspect.
++    sampled_image_usage: bool,
++    sampled_identity: bool,
++    sampled_color: bool,
+     /// The word its attachment views are of ([`Plan`]'s `attachment_word`), whose format its
+     /// image is of or lists; `None` where they are of its own format.
+     attachment_word: Option<WordAttachment>,
+@@ -270,7 +277,9 @@ pub(crate) struct TextureInner {
+     emulation: FormatEmulation,
+     /// The image views render passes rendered into, one for each level, first layer and layer
+     /// count of the image a pass rendered into (`Texture::attachment`), kept until the texture is
+-    /// gone or, past [`attachment_bound`], evicted while idle ([`AttachmentViews`]).
++    /// gone or, past [`attachment_bound`], evicted while idle ([`AttachmentViews`]). A texture
++    /// whose own sampled view serves as its attachment view keeps none for it
++    /// ([`TextureObject::attachment_view`]).
+     attachments: Mutex<AttachmentViews>,
+     /// Its view of its image's shadow, where a draw may read an attachment through it on a device
+     /// without the attachment feedback loop (`crate::shadow`): the sampled view's own type,
+@@ -425,7 +434,8 @@ impl ShadowView {
+ /// list holds it ([`AttachmentViews`]), and so does each command buffer not yet retired whose pass
+ /// rendered into it, from that pass's begin (`crate::kept::ByKind::attachment_views`). A hold is
+ /// taken only under the list's lock, so a view the lock finds with the list's count alone is idle,
+-/// and stays idle while the lock is held.
++/// and stays idle while the lock is held. A texture whose own sampled view is its attachment view
++/// has no such entry: its image holds that view (`TextureObject::attachment_view`).
+ static NEXT_ATTACHMENT_VIEW_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+ 
+ pub(crate) struct AttachmentView {
+@@ -513,7 +523,8 @@ pub(crate) struct Attachment {
+     pub(crate) view: vk::ImageView,
+     /// The texture's view, `view`, as its list keeps it: a hold taken under the list's lock,
+     /// which the pass's command buffer keeps until it retires ([`AttachmentView`]). `None` for a
+-    /// resolve image's view, which its texture keeps for its life.
++    /// resolve image's view, or a texture's own sampled view reused as its attachment view, each
++    /// of which its texture keeps for its life.
+     pub(crate) held: Option<Arc<AttachmentView>>,
+     pub(crate) image: vk::Image,
+     /// The level and first layer in the image.
+@@ -2147,6 +2158,9 @@ impl Device {
+             storage_reads: plan.storage_reads,
+             alias: plan.alias,
+             views_usage: None,
++            sampled_image_usage: plan.own_views(plan.usage).is_none(),
++            sampled_identity: plan.sampled_identity(),
++            sampled_color: plan.sampled_color(),
+             attachment_word: None,
+             unit: plan.unit,
+             index,
+@@ -2653,6 +2667,9 @@ impl Device {
+             storage_reads: plan.storage_reads,
+             alias: plan.alias,
+             views_usage,
++            sampled_image_usage: views_usage.is_none(),
++            sampled_identity: plan.sampled_identity(),
++            sampled_color: plan.sampled_color(),
+             attachment_word: plan.attachment_word,
+             unit: plan.unit,
+             index,
+@@ -3098,6 +3115,16 @@ impl Plan {
+         (self.extended || self.attachment_word.is_some()).then_some(usage & self.supported)
+     }
+ 
++    /// Whether its sampled view's components are the identity swizzle ([`identity_components`]).
++    fn sampled_identity(&self) -> bool {
++        (self.sampled).is_some_and(|(components, _)| identity_components(components))
++    }
++
++    /// Whether its sampled view selects the colour aspect.
++    fn sampled_color(&self) -> bool {
++        (self.sampled).is_some_and(|(_, aspect)| aspect == vk::ImageAspectFlags::COLOR)
++    }
++
+     /// The image's create flags over `shape`'s: mutable where it lists formats for its views,
+     /// cube-compatible where the plan makes it so, of extended usage where it is extended, and
+     /// 2D-array-compatible where it is a 3D
+@@ -4603,6 +4630,86 @@ pub(crate) fn components(
+     })
+ }
+ 
++/// Whether `components` is the identity swizzle: each component comes from itself, either
++/// `VK_COMPONENT_SWIZZLE_IDENTITY` or its own source channel. A framebuffer attachment's view
++/// must be the identity swizzle (`VUID-VkFramebufferCreateInfo-pAttachments-00884`), and a
++/// sampled view that is one can serve as an attachment view.
++pub(crate) fn identity_components(components: vk::ComponentMapping) -> bool {
++    use vk::ComponentSwizzle as S;
++    matches!(components.r, S::IDENTITY | S::R)
++        && matches!(components.g, S::IDENTITY | S::G)
++        && matches!(components.b, S::IDENTITY | S::B)
++        && matches!(components.a, S::IDENTITY | S::A)
++}
++
++/// The texture- and request-level facts that decide whether a texture's own sampled view is also
++/// its render pass attachment view ([`shares_sampled_view`]). Each is what the sampled view, the
++/// attachment view and the pass ask of that image view:
++///
++/// - both view the texture's own image, of the same format, the identity swizzle and the colour
++///   aspect alone;
++/// - both cover the same subresources: the sampled view covers every level and layer, so the
++///   image has one level and one layer and the pass asks for that one level, slice and layer;
++/// - neither takes a `VkImageViewUsageCreateInfo`, so both take the image's usage;
++/// - the request's view type is the sampled view's: a 2D texture's `TYPE_2D`;
++/// - the device has no attachment feedback loop, whose paths stay as they were.
++///
++/// Everything else makes the attachment view the texture's own cached view.
++#[derive(Clone, Copy, Debug)]
++pub(crate) struct SampledAsAttachment {
++    /// The attachment request: its level, slice, 3D depth plane and layer count.
++    pub(crate) level: u32,
++    pub(crate) slice: u32,
++    pub(crate) plane: Option<u32>,
++    pub(crate) layers: u32,
++    /// The texture descriptor: its type, sample count, level count, array length and depth.
++    pub(crate) texture_type: TextureType,
++    pub(crate) sample_count: u32,
++    pub(crate) levels: u32,
++    pub(crate) array_length: u32,
++    pub(crate) depth: u32,
++    /// The texture's image is its own, not a view's of another image.
++    pub(crate) own_image: bool,
++    /// The image's format is the texture's own, the sampled view's and the attachment's: no
++    /// attachment word and no other format.
++    pub(crate) format_matches: bool,
++    /// The image and the sampled view are colour-only, selecting the colour aspect.
++    pub(crate) color: bool,
++    /// The image has a sampled view.
++    pub(crate) sampled: bool,
++    /// The sampled view's components are the identity swizzle.
++    pub(crate) identity: bool,
++    /// The sampled view takes the image's usage alone (no `VkImageViewUsageCreateInfo`).
++    pub(crate) sampled_usage: bool,
++    /// The attachment view would take the image's usage alone too.
++    pub(crate) attachment_usage: bool,
++    /// The device has no attachment feedback loop.
++    pub(crate) legacy: bool,
++}
++
++/// Whether the own sampled view described by `facts` is the same image view as the render pass
++/// attachment view (`VUID-VkFramebufferCreateInfo-pAttachments-00883`, `-00884`, `-00877`,
++/// `-02633`, `-00879`, `-00880`).
++pub(crate) fn shares_sampled_view(facts: &SampledAsAttachment) -> bool {
++    facts.level == 0
++        && facts.slice == 0
++        && facts.plane.is_none()
++        && facts.layers == 1
++        && facts.texture_type == TextureType::Type2D
++        && facts.sample_count == 1
++        && facts.levels == 1
++        && facts.array_length == 1
++        && facts.depth == 1
++        && facts.own_image
++        && facts.format_matches
++        && facts.color
++        && facts.sampled
++        && facts.identity
++        && facts.sampled_usage
++        && facts.attachment_usage
++        && facts.legacy
++}
++
+ /// The view type of the storage element of a texture viewed as `view_type`: a cube's or a cube
+ /// array's is the 2D array of its faces, layer `6 · cube + face`, the image the translator's
+ /// identity domains declare a storage cube as and read and write by face; any other texture's is
+@@ -6650,6 +6757,9 @@ impl Texture {
+             storage_reads: plan.storage_reads,
+             alias,
+             views_usage,
++            sampled_image_usage: views_usage.is_none(),
++            sampled_identity: plan.sampled_identity(),
++            sampled_color: plan.sampled_color(),
+             attachment_word,
+             unit: plan.unit,
+             index,
+@@ -7708,6 +7818,56 @@ pub(crate) trait TextureObject {
+             }
+         };
+         let format = word.map_or(self.object().format, |word| word.word_format().into());
++        // A single-level, single-layer 2D colour texture's own sampled view is the very view this
++        // attachment asks for where the two cover the same image, format, aspect, subresources,
++        // swizzle and usage ([`shares_sampled_view`]): reuse it rather than make a second view
++        // of the same image. The sampled view is the image's, which the texture holds for its
++        // life; the command buffer keeps the texture through this pass (`render_encoder::begin`),
++        // so the attachment needs no `AttachmentView` hold of its own, as a resolve image's view
++        // needs none. Every other shape makes and keeps the view below.
++        let shares = SampledAsAttachment {
++            level,
++            slice,
++            plane,
++            layers,
++            texture_type: d.texture_type,
++            sample_count: d.sample_count,
++            levels: d.mipmap_level_count,
++            array_length: d.array_length,
++            depth: d.depth,
++            own_image: self.object().view.is_none(),
++            format_matches: self.object().attachment_word.is_none()
++                && self.object().format == image.format,
++            color: image.aspects == vk::ImageAspectFlags::COLOR && self.object().sampled_color,
++            sampled: image.sampled.is_some(),
++            identity: self.object().sampled_identity,
++            sampled_usage: self.object().sampled_image_usage,
++            attachment_usage: self.object().attachment_word.is_none()
++                && self.object().views_usage.is_none(),
++            legacy: !self.object().core.feedback_loop,
++        };
++        if shares_sampled_view(&shares) {
++            let view = image
++                .sampled
++                .expect("the decision asked for a sampled view");
++            return Ok(Attachment {
++                view,
++                held: None,
++                image: image.image,
++                level: 0,
++                layer: 0,
++                layers: 1,
++                aspects: image.aspects,
++                home: image.home,
++                extent: [d.width, d.height],
++                volume: false,
++                format: self.object().format,
++                word: None,
++                samples: vk::SampleCountFlags::from_raw(d.sample_count),
++                linear: image.stand_ins.is_some(),
++                view_usage: image.made_usage,
++            });
++        }
+         let mut kept = lock(&self.object().attachments);
+         let take = kept.takes;
+         kept.takes += 1;
+@@ -9484,6 +9644,9 @@ impl Device {
+             storage_reads: form.reads,
+             alias: None,
+             views_usage: None,
++            sampled_image_usage: false,
++            sampled_identity: false,
++            sampled_color: false,
+             attachment_word: None,
+             unit: Some(CopyUnit {
+                 aspect: vk::ImageAspectFlags::COLOR,
+@@ -9801,6 +9964,9 @@ impl Device {
+             storage_reads: plan.storage_reads,
+             alias: plan.alias,
+             views_usage,
++            sampled_image_usage: plan.own_views(made.usage).is_none(),
++            sampled_identity: plan.sampled_identity(),
++            sampled_color: plan.sampled_color(),
+             attachment_word: None,
+             unit: plan.unit,
+             index,
