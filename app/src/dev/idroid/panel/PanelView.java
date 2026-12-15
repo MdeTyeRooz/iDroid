@@ -330,6 +330,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         super.onDetachedFromWindow();
     }
 
+    @Override
+    public void onWindowFocusChanged(boolean hasWindowFocus) {
+        super.onWindowFocusChanged(hasWindowFocus);
+        if (hasWindowFocus && requestedHz > 0) applyRateNow();
+    }
+
     /** What the screen says while there is no picture. */
     void setStatus(String line, String detail) {
         status = line;
