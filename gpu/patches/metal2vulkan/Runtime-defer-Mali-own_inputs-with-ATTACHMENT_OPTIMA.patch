@@ -17,11 +17,36 @@ VK_EXT_rasterization_order_attachment_access (!feedback_loop && raster_order):
   tile CRC signature buffers stay valid across frames (~10% write BW savings),
   while preserving UNDEFINED on Adreno and CI/lavapipe.
 ---
+ crates/metal2vulkan-runtime/src/device.rs     |  6 ++
  crates/metal2vulkan-runtime/src/pass.rs       | 54 ++++++++++++++
  .../src/render_encoder.rs                     | 71 ++++++++++++++++---
  .../metal2vulkan-runtime/src/render_pass.rs   | 20 ++++--
- 3 files changed, 128 insertions(+), 17 deletions(-)
+ 4 files changed, 134 insertions(+), 17 deletions(-)
 
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index fe17289e4c8c429bef0902891c4da6d38d93b1dc..20aad0b0f5edd788e86ba404c71879c84b52d87e 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -316,6 +316,11 @@ pub(crate) struct Core {
+     /// rasterization-order flag on its subpass, and its pipelines the matching colour-blend flag,
+     /// so a draw's reads answer its own earlier fragments as Metal's do.
+     pub(crate) raster_order: bool,
++    /// True on ARM's proprietary Mali Vulkan driver (`VK_DRIVER_ID_ARM_PROPRIETARY`, or vendor
++    /// 0x13B5 when not Mesa PanVK). Used for Mali Valhall TBR optimizations (deferred `own_inputs`
++    /// with `ATTACHMENT_OPTIMAL`, TE-preserving `LOAD_OP_CLEAR`, and 8x8 `Form::Square` compute
++    /// workgroups).
++    pub(crate) arm_proprietary: bool,
+     /// ARM's proprietary Mali driver without `VK_EXT_rasterization_order_attachment_access` still
+     /// orders subpass input-attachment reads in rasterization order within a draw when the pass
+     /// declares a `BY_REGION` subpass self-dependency (ARM Vulkan Framebuffer Fetch guide). Skip
+@@ -1207,6 +1212,7 @@ impl Device {
+             loop_enable,
+             tile_image_color_read: capabilities.tile_image_color_read,
+             raster_order: capabilities.raster_order,
++            arm_proprietary,
+             arm_implicit_raster_order,
+             shader_clip_distance: capabilities.features.core.shader_clip_distance == vk::TRUE,
+             multi_viewport: capabilities.features.core.multi_viewport == vk::TRUE,
 diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
 index 17d7fbeaf39c98a19ec08cec00f687f62efc57be..7e6665a6d46cfb647c5acdd3403ebc65bc240410 100644
 --- a/crates/metal2vulkan-runtime/src/pass.rs
