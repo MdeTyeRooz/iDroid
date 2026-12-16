@@ -174,15 +174,7 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 30 && !shouldRehideSystemBarsApi30()) return;
         applyImmersiveMode();
     };
-    private final Runnable finishHomeExit = () -> {
-        if (!resumed || !hasWindowFocus() || isFinishing() || isDestroyed()) return;
-        if (!moveTaskToBack(true)) {
-            android.content.Intent home = new android.content.Intent(android.content.Intent.ACTION_MAIN);
-            home.addCategory(android.content.Intent.CATEGORY_HOME);
-            home.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
-            try { startActivity(home); } catch (RuntimeException ignored) {}
-        }
-    };
+    private final Runnable finishHomeExit = this::finishHomeExitAction;
     private long lastBackGestureMs;
     private android.widget.Toast backHintToast;
     private boolean lockTaskRequestedThisSession;
@@ -359,6 +351,16 @@ public final class MainActivity extends Activity {
         if (decor != null) decor.removeCallbacks(finishHomeExit);
         lockTaskRequestedThisSession = true;
         stopGestureLockTask();
+    }
+
+    private void finishHomeExitAction() {
+        if (!resumed || !hasWindowFocus() || isFinishing() || isDestroyed()) return;
+        if (!moveTaskToBack(true)) {
+            android.content.Intent home = new android.content.Intent(android.content.Intent.ACTION_MAIN);
+            home.addCategory(android.content.Intent.CATEGORY_HOME);
+            home.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+            try { startActivity(home); } catch (RuntimeException ignored) {}
+        }
     }
 
     private void exitToAndroidHome() {
