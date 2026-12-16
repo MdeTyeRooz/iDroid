@@ -55,8 +55,8 @@ int deallocate(uint64_t, uint64_t) { return 0; }
 bool write_held(uint64_t) { return false; }
 uint64_t mapped_bytes() { return 0; }
 int reclaim_allocate(uint32_t, uint32_t, uint64_t*, uint64_t*) { return 4; }
-int reclaim_flush(uint32_t, uint64_t*) { return 4; }
-int reclaim_resize(uint32_t, uint64_t*) { return 4; }
+int reclaim_flush(uint32_t, uint64_t*, uint64_t*) { return 4; }
+int reclaim_resize(uint32_t, uint64_t*, uint64_t*) { return 4; }
 int reclaim_query(uint64_t*, uint64_t*) { return 4; }
 }  // namespace vm
 

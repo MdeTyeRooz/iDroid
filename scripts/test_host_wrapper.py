@@ -54,6 +54,7 @@ EXPECTED_HOST_ORDER = [
     "aiotest",
     "shareabletest",
     "threadinfotest",
+    "pacgatest",
     "shmtest",
     "inocachetest",
     "workqtest",
