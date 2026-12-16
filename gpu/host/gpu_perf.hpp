@@ -42,7 +42,6 @@
 #include <unistd.h>
 
 #include <algorithm>
-#include <atomic>
 #include <chrono>
 #include <mutex>
 #include <string>
@@ -185,7 +184,10 @@ inline GpuPlan gpu_plan(const std::vector<GpuPolicy>& policies, const std::vecto
 class GpuPerf {
  public:
   // A thread of this process, by the name the kernel gives it (its comm).
-  using Thread = FrameHint::Thread;
+  struct Thread {
+    int32_t tid = 0;
+    std::string comm;
+  };
 
   // What the platform gives and a test does not: the CPU's policies, the CPUs this process may
   // run on, this process's threads, the two calls that place one, and a clock.
@@ -239,63 +241,50 @@ class GpuPerf {
     return !r.refused;
   }
 
-  // Places one thread of this process now, outside the scan's 500 ms interval: the host's own
-  // threads are placed at the moment it starts them, since a thread it accepts is a frame
-  // thread (`gpu-client-3`) that the next QueueCreate scan may not come for a while, or at all.
-  // A thread already placed is not asked again. False when it is no frame thread or was refused.
-  bool place_thread(int32_t tid, const char* comm) {
-    std::lock_guard<std::mutex> hold(lock_);
-    plan_locked();
-    std::string name = comm ? comm : "";
-    // Linux truncates a thread's comm to 15 bytes. Truncate here too, so the name stored in
-    // boosted_ is the one /proc/self/task reports and the next scan recognises the thread.
-    if (name.size() > 15) name.resize(15);
-    return place_one_locked(Thread{tid, name});
-  }
-
-  // A thread this host started and has now finished: its record goes, so a TID Linux reuses for
-  // another thread is not taken for the one already placed.
-  void forget_thread(int32_t tid) {
-    std::lock_guard<std::mutex> hold(lock_);
-    boosted_.erase(tid);
-  }
-
-  // A queue can outlive several generations of ring and lane workers. Ask the listener
-  // to pick up late workers while frames are flowing, even without another QueueCreate.
-  // A single picture, or a 10 Hz idle panel, does not start periodic /proc scans.
-  bool refresh_due() {
-    using namespace std::chrono;
-    const auto now = duration_cast<nanoseconds>(seams_.now().time_since_epoch()).count();
-    const auto last = last_frame_ns_.exchange(now, std::memory_order_relaxed);
-    if (last < 0 || !FrameHint::active_interval(now - last)) return false;
-    int64_t next = next_refresh_ns_.load(std::memory_order_relaxed);
-    return now >= next && next_refresh_ns_.compare_exchange_strong(
-        next, now + duration_cast<nanoseconds>(kScanInterval).count(), std::memory_order_relaxed);
-  }
-
   // Each thread of this process whose work is a frame's. QueueCreate bursts call this often: a
   // full scan waits 500 ms after the last (the first always scans), and a thread it has placed is
   // not placed again unless its TID now names another thread.
-  void apply_placement(FrameHint* hint = nullptr) {
-    // A concurrent scan is already taking care of this request. Queue creation
-    // must not wait behind a scan the listener started for a previous frame.
-    std::unique_lock<std::mutex> hold(lock_, std::try_to_lock);
-    if (!hold) return;
+  void apply_placement() {
+    std::lock_guard<std::mutex> hold(lock_);
     plan_locked();
     const auto now = seams_.now();
-    if (placed_at_.time_since_epoch().count() && now - placed_at_ < kScanInterval) return;
-    placed_at_ = now;
-    next_refresh_ns_.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
-        (now + kScanInterval).time_since_epoch()).count(), std::memory_order_relaxed);
+    if (!placed_at_.time_since_epoch().count() || now - placed_at_ >= std::chrono::milliseconds(500))
+      placed_at_ = now;
+    else
+      return;
     std::unordered_set<int32_t> live;
-    auto threads = seams_.threads();
-    for (const Thread& t : threads) {
+    for (const Thread& t : seams_.threads()) {
       live.insert(t.tid);
-      place_one_locked(t);
+      if (!is_frame_thread(t.comm)) continue;
+      auto it = boosted_.find(t.tid);
+      if (it != boosted_.end() && it->second == t.comm) continue;
+      Refusal refused;
+      if (boost_tid(t.tid, -8, true, &refused)) {
+        boosted_[t.tid] = t.comm;
+      } else if (refused.refused) {
+        note_refusal(t.tid, t.comm, refused);
+      }
     }
     for (auto it = boosted_.begin(); it != boosted_.end();)
       if (live.count(it->first)) ++it; else it = boosted_.erase(it);
-    if (hint) hint->offer_threads(std::move(threads));
+  }
+
+  // Places one named frame thread now and records it as apply_placement() does, independent of
+  // the full scan's 500 ms wait. gpu-service calls this once it has its name: a startup scan
+  // that raced with that rename may have skipped it and spent the scan window, and a later
+  // QueueCreate would otherwise be the next chance to place it.
+  bool place_thread(int32_t tid, const std::string& comm) {
+    std::lock_guard<std::mutex> hold(lock_);
+    plan_locked();
+    auto it = boosted_.find(tid);
+    if (it != boosted_.end() && it->second == comm) return true;
+    Refusal refused;
+    if (boost_tid(tid, -8, true, &refused)) {
+      boosted_[tid] = comm;
+      return true;
+    }
+    if (refused.refused) note_refusal(tid, comm, refused);
+    return false;
   }
 
   // Whether `comm` is a thread whose work is a frame's: listed by name, because Linux truncates a
@@ -309,32 +298,16 @@ class GpuPerf {
   const GpuPlan& plan() const { return plan_; }
 
  private:
-  // One thread, under lock: a frame thread not already placed is given the placement. Returns
-  // whether it took it. The refusal budgets are the two calls', three lines each, as the scan
-  // logs them.
-  bool place_one_locked(const Thread& t) {
-    if (!is_frame_thread(t.comm)) return false;
-    auto it = boosted_.find(t.tid);
-    if (it != boosted_.end() && it->second == t.comm) return true;
-    Refusal refused;
-    if (boost_tid(t.tid, -8, true, &refused)) {
-      boosted_[t.tid] = t.comm;
-      return true;
-    }
-    if (refused.refused) {
-      // Once or twice only: a refusal is what a restricted process does every time, and the
-      // scan that would repeat it runs every 500 ms. The two calls count their refusals apart,
-      // so a thread whose render priority its process's ceiling refuses does not spend the
-      // lines the affinity's refusal needs.
-      int& seen = refused.affinity ? affinity_refusals_ : nice_refusals_;
-      if (seen < 3) {
-        ++seen;
-        say_("the CPU placement: %s for %s (%d) on tid %d was refused; the next scan tries it again",
-             refused.affinity ? "the affinity" : "the render priority", t.comm.c_str(),
-             refused.error, static_cast<int>(t.tid));
-      }
-    }
-    return false;
+  // One refusal line under lock, at most three for each of the two calls. They count their
+  // refusals apart, so a thread whose render priority its process's ceiling refuses does not spend
+  // the lines the affinity's refusal needs.
+  void note_refusal(int32_t tid, const std::string& comm, const Refusal& refused) {
+    int& seen = refused.affinity ? affinity_refusals_ : nice_refusals_;
+    if (seen >= 3) return;
+    ++seen;
+    say_("the CPU placement: %s for %s (%d) on tid %d was refused; the next scan tries it again",
+         refused.affinity ? "the affinity" : "the render priority", comm.c_str(), refused.error,
+         static_cast<int>(tid));
   }
 
   // The plan, once, and its one line of log: init and the first scan both come through here, so
@@ -496,7 +469,5 @@ class GpuPerf {
   // Under lock: each thread already given render priority, by the name it had: a thread whose TID
   // the kernel gives to another is not mistaken for the one that had it.
   std::unordered_map<int32_t, std::string> boosted_;
-  static constexpr auto kScanInterval = std::chrono::milliseconds(500);
-  std::atomic<int64_t> last_frame_ns_{-1}, next_refresh_ns_{0};
   std::chrono::steady_clock::time_point placed_at_{};  // under lock: the last full scan
 };

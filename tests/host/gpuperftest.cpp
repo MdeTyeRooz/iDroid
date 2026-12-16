@@ -7,7 +7,6 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include "../../gpu/host/gpu_perf.hpp"
@@ -280,44 +279,40 @@ void test_placement_scan() {
         "a tid that left and came back is placed again");
 }
 
-void test_late_frame_workers() {
-  using namespace std::chrono;
+// A startup scan can run before the service thread has its name, so the scan skips it. Its own
+// placement after the rename must still happen inside the scan's 500 ms wait and be recorded so
+// the next full scan does not place it again.
+void test_service_thread_placement_after_rename() {
   Fake fake;
   g = &fake;
-  fake.now += seconds(1);
   fake.policies = sm8735();
   fake.allowed = {0, 1, 2, 3, 4, 5, 6, 7};
-  fake.threads = {{101, "m2v-submit"}};
+  fake.threads = {{100, "gpu-host"}, {101, "gpu-host"}};
   GpuPerf perf(seam_say, test_seams());
+  perf.init();
+  fake.now = std::chrono::steady_clock::time_point(std::chrono::seconds(100));
   perf.apply_placement();
-  fake.threads.push_back({102, "rvg-ring0-1"});
-  fake.threads.push_back({103, "rvg-lane-0x1000"});
-  fake.threads.push_back({104, "rvg-compile-1"});
-
-  for (int i = 0; i < 10; ++i) {
-    fake.now += milliseconds(100);
-    check(!perf.refresh_due(), "idle pictures leave placement asleep");
-  }
-  fake.now += milliseconds(16);
-  check(perf.refresh_due(), "moving pictures request a scan without another QueueCreate");
-  check(fake.scans == 1, "the present thread does not scan");
+  check(fake.scans == 1 && fake.nices.empty(),
+        "a scan before the service thread is named skips it");
+  fake.threads[1].comm = "gpu-service";
+  check(perf.place_thread(101, "gpu-service"),
+        "the service thread places itself directly after the rename");
+  check(fake.scans == 1, "without waiting for another full scan");
+  check(fake.nices == std::vector<std::pair<int32_t, int>>({{101, -8}}),
+        "with the render priority");
+  check(fake.pins.size() == 1 && fake.pins[0].first == 101 &&
+            joined(fake.pins[0].second) == "0,1,2,3,4,5",
+        "and the performance CPUs");
+  check(perf.place_thread(101, "gpu-service") && fake.nices.size() == 1 &&
+            fake.pins.size() == 1,
+        "placing the recorded service thread again is a no-op");
+  fake.now += std::chrono::milliseconds(499);
   perf.apply_placement();
-  check(fake.scans == 2 && fake.nices.size() == 3 && fake.pins.size() == 3 &&
-            fake.nices[1] == std::make_pair(102, -8) && fake.nices[2] == std::make_pair(103, -8),
-        "late ring and lane workers get render priority, the compiler keeps its own");
-
-  fake.threads[1] = {105, "rvg-ring0-0"};
-  int requests = 0;
-  for (int i = 0; i < 60; ++i) {
-    fake.now += milliseconds(8);
-    if (perf.refresh_due()) ++requests;
-  }
-  check(requests == 0, "a burst of draws coalesces into one request");
-  fake.now += milliseconds(20);
-  check(perf.refresh_due(), "a sustained animation checks again after half a second");
+  check(fake.scans == 1, "the full scan remains throttled");
+  fake.now += std::chrono::milliseconds(1);
   perf.apply_placement();
-  check(fake.nices.size() == 4 && fake.nices.back().first == 105,
-        "the replacement worker is placed once");
+  check(fake.scans == 2 && fake.nices.size() == 1,
+        "a later full scan reuses the recorded service-thread placement");
 }
 
 void test_refusal_log() {
@@ -443,59 +438,6 @@ void test_no_plan_no_scan() {
   check(fake.pins.empty(), "and no affinity, a pin to every CPU being none");
 }
 
-// A thread the host starts after a scan, inside the 500 ms interval: it is placed when it is
-// named, and the scan that follows does not place it a second time.
-void test_direct_placement() {
-  Fake fake;
-  g = &fake;
-  fake.policies = sm8735();
-  fake.allowed = {0, 1, 2, 3, 4, 5, 6, 7};
-  fake.threads = {{100, "gpu-host"}};
-  GpuPerf perf(seam_say, test_seams());
-  perf.init();
-  fake.now = std::chrono::steady_clock::time_point(std::chrono::seconds(100));
-  perf.apply_placement();
-  check(fake.scans == 1 && fake.nices.empty(), "the first scan finds no frame thread");
-  // A client thread accepted within the scan's 500 ms wait: the scan would skip it entirely.
-  fake.threads.push_back({110, "gpu-client-0"});
-  check(perf.place_thread(110, "gpu-client-0"), "the client thread takes the placement at once");
-  check(fake.nices.size() == 1 && fake.nices[0] == std::make_pair(int32_t(110), -8),
-        "with its render priority");
-  check(fake.pins.size() == 1 && fake.pins[0].first == 110 && joined(fake.pins[0].second) == "0,1,2,3,4,5",
-        "and the six performance CPUs");
-  check(perf.place_thread(110, "gpu-client-0"), "placing it again is a no-op");
-  check(fake.nices.size() == 1, "no second call");
-  fake.now += std::chrono::milliseconds(100);
-  perf.apply_placement();
-  check(fake.scans == 1, "the scan still waits its 500 ms");
-  fake.now += std::chrono::milliseconds(400);
-  perf.apply_placement();
-  check(fake.scans == 2 && fake.nices.size() == 1, "and then does not place it twice");
-  // A thread that is no frame thread, or a name the kernel truncated.
-  check(!perf.place_thread(111, "gpu-host"), "a non-frame thread is left alone");
-  check(perf.place_thread(112, "gpu-client-1"), "a second client thread");
-  fake.threads.push_back({112, "gpu-client-1"});
-  check(perf.place_thread(113, "reims-vgpu.windows-overlong"),
-        "a comm longer than 15 bytes is placed under its truncated name");
-  fake.threads.push_back({113, "reims-vgpu.wind"});
-  check(fake.nices.size() == 3, "three threads placed in total");
-  // A refusal from the direct call spends the same budget as the scan's, and the scan retries.
-  fake.refuse_cpus = true;
-  fake.threads.push_back({114, "gpu-client-2"});
-  check(!perf.place_thread(114, "gpu-client-2"), "a refused client thread does not take it");
-  check(logged("the affinity for gpu-client-2 (22) on tid 114 was refused") == 1,
-        "its refusal is said once");
-  fake.refuse_cpus = false;
-  fake.now += std::chrono::milliseconds(500);
-  perf.apply_placement();
-  check(fake.nices.size() == 5 && fake.nices.back().first == 114,
-        "the next scan retries it and places it");
-  // A finished connection thread's record is retired, so a reused TID is placed anew.
-  perf.forget_thread(114);
-  check(perf.place_thread(114, "gpu-client-2"), "a reused TID takes the placement again");
-  check(fake.nices.size() == 6, "with a fresh call");
-}
-
 void test_frame_thread_names() {
   check(GpuPerf::is_frame_thread("reims-vgpu.wind"), "the window thread");
   check(GpuPerf::is_frame_thread("reims-vgpu.windows"), "Linux's 15-byte truncation of it");
@@ -506,16 +448,43 @@ void test_frame_thread_names() {
         "the host's service thread and the display relay's");
   for (const char* comm : {"rvg-control", "rvg-refresh", "rvg-ring0-0", "rvg-surfaces-0",
                            "rvg-lane-0", "rvg-queue-0", "rvg-lane", "rvg-queue\n",
-                           "rvg-helper", "rvg-helper-0"}) {
+                           "rvg-helper", "rvg-helper\n"}) {
     check(FrameHint::classify_comm(comm) == FrameHint::ThreadKind::kVgpu, comm);
     check(GpuPerf::is_frame_thread(comm), comm);
   }
-  for (const char* comm : {"rvg-compile-0", "rvg-views-age", "rvg-shape-age", "rvg-queuer"}) {
+  for (const char* comm : {"rvg-compile-0", "rvg-views-age", "rvg-shape-age", "rvg-queuer", "rvg-helpers"}) {
     check(FrameHint::classify_comm(comm) == FrameHint::ThreadKind::kLibrary, comm);
     check(!GpuPerf::is_frame_thread(comm), comm);
   }
   check(GpuPerf::is_frame_thread("gpu-client-0"), "guest requests are placed");
   check(!GpuPerf::is_frame_thread("gpu-host") && !GpuPerf::is_frame_thread(""), "and nothing else");
+}
+
+// The policies of an Exynos 2400 (s5e9945): 4x A520 at 1.959 GHz, 3x A720 at 2.592, 2x A720 at
+// 2.900 and one Cortex-X4 at 3.207, each cluster a policy of its own. The 2400e has the same four
+// clusters with its prime core capped at 3.110 GHz.
+std::vector<GpuPolicy> exynos2400() {
+  return {{1959000, {0, 1, 2, 3}}, {2592000, {4, 5, 6}}, {2900000, {7, 8}}, {3207000, {9}}};
+}
+
+std::vector<GpuPolicy> exynos2400e() {
+  return {{1959000, {0, 1, 2, 3}}, {2592000, {4, 5, 6}}, {2900000, {7, 8}}, {3110000, {9}}};
+}
+
+void test_exynos2400_plan() {
+  Fake fake;
+  g = &fake;
+  fake.allowed = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+  fake.policies = exynos2400();
+  GpuPlan plan = gpu_plan(fake.policies, fake.allowed);
+  check(plan.has_p_cores && plan.max_khz == 3207000,
+        "Exynos 2400's four clusters are a heterogeneous CPU with a 3.207 GHz prime");
+  check(joined(plan.cpus) == "4,5,6,7,8,9", "Exynos 2400 P set is the six CPUs above 1.959 GHz");
+  fake.policies = exynos2400e();
+  plan = gpu_plan(fake.policies, fake.allowed);
+  check(plan.has_p_cores && plan.max_khz == 3110000,
+        "Exynos 2400e's four clusters are a heterogeneous CPU with a 3.110 GHz prime");
+  check(joined(plan.cpus) == "4,5,6,7,8,9", "Exynos 2400e P set is the same six CPUs");
 }
 
 }  // namespace
@@ -529,13 +498,13 @@ int main() {
   test_log_once();
   test_boost_tid();
   test_placement_scan();
-  test_late_frame_workers();
+  test_service_thread_placement_after_rename();
   test_refusal_log();
   test_refusal_budgets();
   test_scan_without_init();
   test_no_plan_no_scan();
-  test_direct_placement();
   test_frame_thread_names();
+  test_exynos2400_plan();
   printf("%s: %d failure(s)\n", failures ? "FAIL" : "ok", failures);
   return failures != 0;
 }

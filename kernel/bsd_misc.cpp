@@ -19,7 +19,6 @@
 #include "fileport.h"
 #include "identity.h"
 #include "ipc.h"
-#include "jetsam.h"
 #include "kevent.h"
 #include "loader.h"
 #include "log.h"
@@ -319,47 +318,13 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     }
     case B_memorystatus_control: {
       // (command, pid, flags, buffer, buffersize)
-      const uint32_t cmd = static_cast<uint32_t>(a[0]);
+      uint32_t cmd = static_cast<uint32_t>(a[0]);
       switch (cmd) {
-        case jetsam::kCmdGetPriorityList:  // GET_PRIORITY_LIST: no entries
-        case jetsam::kCmdGetSnapshot:      // GET_SNAPSHOT
+        case 1:   // GET_PRIORITY_LIST: no entries
+        case 3:   // GET_SNAPSHOT
           *out = Sys::ok(0);
           return true;
-        case jetsam::kCmdSetPriorityProperties: {
-          const int32_t pid = static_cast<int32_t>(a[1]);
-          const uint64_t buf = a[3];
-          const uint64_t len = a[4];
-          if (pid > 0 && buf && len >= sizeof(jetsam::PriorityProperties)) {
-            jetsam::PriorityProperties props{};
-            memcpy(&props, gp<uint8_t>(buf), sizeof props);
-            proc::set_jetsam_priority(pid, props.priority);
-          }
-          ILOG(kTrap, "  memorystatus_control cmd %u pid %d", cmd, pid);
-          *out = Sys::ok(0);
-          return true;
-        }
-        case jetsam::kCmdGrpSetProperties: {
-          const uint32_t flags = static_cast<uint32_t>(a[2]);
-          const uint64_t buf = a[3];
-          const uint64_t len = a[4];
-          if ((flags & jetsam::kFlagsGrpSetPriority) && buf &&
-              len >= sizeof(jetsam::PropertiesEntryV1) &&
-              (len % sizeof(jetsam::PropertiesEntryV1)) == 0) {
-            const size_t n = std::min(static_cast<size_t>(len / sizeof(jetsam::PropertiesEntryV1)),
-                                      jetsam::kMaxGroupEntries);
-            const uint8_t* src = gp<uint8_t>(buf);
-            for (size_t i = 0; i < n; ++i) {
-              jetsam::PropertiesEntryV1 entry{};
-              memcpy(&entry, src + i * sizeof entry, sizeof entry);
-              if (entry.version == 1 && entry.pid > 0)
-                proc::set_jetsam_priority(entry.pid, entry.priority);
-            }
-          }
-          ILOG(kTrap, "  memorystatus_control grp_set flags 0x%x len %llu", flags,
-               static_cast<unsigned long long>(len));
-          *out = Sys::ok(0);
-          return true;
-        }
+        case 2:   // SET_PRIORITY_PROPERTIES
         default:
           ILOG(kTrap, "  memorystatus_control cmd %u pid %d", cmd, static_cast<int>(a[1]));
           *out = Sys::ok(0);

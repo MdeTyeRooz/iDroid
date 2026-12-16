@@ -1,6 +1,6 @@
 # Hardware rendering
 
-The app uses CPU rendering on Android 10. The GPU host needs Android 11 or later.
+The GPU host needs Android 11 or later: on Android 10 there is CPU rendering alone, where chosen.
 On Android 11 the display link assigns each live buffer an ID until the reader removes it.
 On Android 12 and later it uses the platform buffer IDs.
 
@@ -74,7 +74,7 @@ Besides the device and build requirements ([README.md](../README.md),
   and omit `--gpu-not cameracaptured` from the development script's options. The
   preview graph needs Metal even when Camera.app draws on the CPU. If the service
   cannot use the GPU, ikernel omits the camera for that boot. A `no-gpu` file still
-  disables the host. The CPU window server needs standard-gamut snapshots and PNG
+  disables the host. The app starts this host only where CPU rendering was chosen (below). The CPU window server needs standard-gamut snapshots and PNG
   gallery resources. The Android app sets aside previous ATX scratch caches on upgrade.
 - [rustup](https://rustup.rs). The reims-vgpu working copy names its toolchain (a dated
   nightly, installed on first use); that toolchain needs the Android target:
@@ -100,17 +100,24 @@ Where the device's own driver is below the floor and the package carries Turnip
 hooks and `libidroid_vulkan.so`, which `build-apk.sh` packs as native libraries), the host
 is started again with `--driver` on the package's library directory, and Turnip draws:
 the Adreno 740's case ([docs/gpu/adreno-740-turnip.md](../docs/gpu/adreno-740-turnip.md)).
-`files/gpu-driver` keeps which driver the last host took a device with (and an optional
-third line, `adapt` or `small`, when the winning attempt used a reduced mode after a
-capability refusal), tried first at the next boot while the package and the system are the
-same (an update of either tries the device's own driver at the normal floor first again). The `driver` part needs Meson, Python's mako, packaging and pyyaml, flex,
+`files/gpu-driver` keeps which driver the last host took a device with, tried first at
+the next boot while the package and the system are the same (an update of either tries the
+device's own driver first again). The `driver` part needs Meson, Python's mako, packaging and pyyaml, flex,
 bison, glslangValidator and CMake; `TURNIP=FILE` takes a `libvulkan_freedreno.so` built elsewhere,
 with `TURNIP_NOTICES=FILE`, its notices (its Mesa, and the copyright notices and terms of what is
 built into it).
 
 Where the host does not start (no GPU the library takes, a package built without
-`build/gpu`), the app boots iOS on the CPU as before. An empty file `no-gpu` in the
-app's `files` directory does the same on purpose. The host's log is `files/gpu-host.log`.
+`build/gpu`), the device is not supported: the setup guide stops at its GPU step, and a
+system installed by an earlier version is not booted but opens the guide there. Drawn on the
+CPU iOS is slow, and where a device got that without asking, it read as a bug of iDroid's.
+The GPU step offers CPU rendering to who asks for it, behind a dialog that says what to
+expect and can be confirmed only after a few seconds; Settings turns it off again. With it
+the app boots iOS on the CPU as before and keeps the host that serves the wallpapers and the
+camera alone. An empty file `no-gpu` beside the guest's root leaves the host out on purpose.
+`scripts/boot-gpu.sh --sw` and the `shell` target do not go through the app and are not
+affected. Safe mode still draws on the CPU, on a device whose GPU can draw for iOS.
+The host's log is `files/gpu-host.log`.
 
 ```sh
 scripts/gpu-sources.sh && scripts/build-gpu.sh && scripts/build.sh && scripts/build-apk.sh
@@ -136,10 +143,9 @@ scripts/gpu-sources.sh reims-vgpu metal2vulkan libadrenotools
 scripts/build-gpu.sh lib bundle host shim
 ```
 
-For a phone, setup and boot try each driver at the normal floor first (unless
-`files/gpu-driver` remembers an earlier `adapt` or `small` winner for the current package
-and system build). If none qualifies, the app retries the system driver with
-`M2V_SMALL_FLOOR=1` and `gpu-host --adapt`. On success it passes `--gpu-not backboardd` to ikernel.
+For a phone, setup and boot try each driver at the normal floor first. If none
+qualifies, the app retries the system driver with `M2V_SMALL_FLOOR=1` and
+`gpu-host --adapt`. On success it passes `--gpu-not backboardd` to ikernel.
 The CPU compositor needs the same standard-gamut PNG snapshots in this mode
 as in services-only mode.
 
@@ -171,8 +177,8 @@ system's frames when it is opened after the boot and has no firmware of its own
 none of this: the tests and the measurements below take the app's (`IDROID_TARGET=app`).
 
 What the boot switches off, and why, is in `scripts/boot-gpu.sh`: Core Animation's
-precompiled pipelines, compressed images and compute blurs (it blurs with render passes),
-the GPU for `cameracaptured`, SwiftUI's RenderBox on the GPU.
+precompiled pipelines, compressed images and compute blurs and variable blurs (it blurs with
+render passes), the GPU for `cameracaptured`, SwiftUI's RenderBox on the GPU.
 
 ## Tests
 
@@ -266,6 +272,19 @@ Things that make the numbers lie: a system just booted (busy for minutes); a war
 (it holds its processors' clocks down); a vendor that caps the refresh rate (MIUI: 60 Hz
 at night, and 60 Hz whenever the screen is not being touched through Android's input).
 
+For a root-free run with the app's own GPU host, open the first Home Screen page
+in portrait. Run `gpu/perf/app-drag.sh` to drag toward the next page or
+`gpu/perf/app-drag.sh widgets` to drag toward Today View. Return to the first
+page before each run. The script checks focus before each swipe and drags six
+times each way. It skips the first display interval, which can include idle time,
+then reports frames delivered to the app divided by elapsed sample time.
+Where SurfaceFlinger reports presentation timestamps, the script also prints
+the rate and median and 95th-percentile frame gaps from the end of the run (up
+to 127 gaps). These are the frames Android presented on the panel layer.
+The compositor's render passes per posted command buffer, GPU time per
+completed buffer, and mean swap wait and copy times come from separate log
+intervals that can overlap the start and end of the run.
+
 Without root, `gpu-host`'s log counts the frames the window sent to the app's layer each second
 (`the display: N frames to the app`), and `adb shell input swipe` drags
 ([docs/gpu/powervr.md](../docs/gpu/powervr.md) says how, on the Pixel 11 Pro).
@@ -344,21 +363,23 @@ one per line, which replaces the host's `-v` for that boot.
 
 ## In-place attachment reads (`gpu/patches/metal2vulkan`)
 
-The attachment feedback loop requires both `VK_EXT_attachment_feedback_loop_layout` and
-`VK_EXT_attachment_feedback_loop_dynamic_state` with their respective features. Each draw
-enables the loop for colour only when it reads through it. Tile-image reads additionally
-require `VK_EXT_shader_tile_image` with colour reads and accelerated coherent access.
+The attachment feedback loop requires `VK_EXT_attachment_feedback_loop_layout`,
+`VK_EXT_attachment_feedback_loop_dynamic_state` and `VK_KHR_dynamic_rendering_local_read`
+with their respective features. A draw enables the loop for colour only when it
+reads through it. Tile-image reads also require `VK_EXT_shader_tile_image` with
+colour reads and accelerated coherent access.
 
 Without the loop (as on the Adreno 840 and Mali-G715), `metal2vulkan` uses a Vulkan
 render pass object. When the colour attachments support input usage, Metal's framebuffer
 fetch (`[[color(n)]]`) reads the current pixel with `subpassLoad` in `GENERAL` layout.
 
-Four changes in `gpu/patches/metal2vulkan` brought the App Library comparison against
+Four changes to `metal2vulkan` brought the App Library comparison against
 the copy-form reference from about 73,662 differing pixels to zero.
 
 - Clear `DontCare` colour loads to zero.
-- Enable `VK_EXT_rasterization_order_attachment_access` where available. With this feature,
-  skip per-draw in-pass barriers after the first load-to-read barrier.
+- Without the feedback loop, [upstream](https://github.com/steelbrain/metal2vulkan/pull/62)
+  enables `VK_EXT_rasterization_order_attachment_access` where available. With this
+  feature, iDroid skips per-draw barriers after the first load-to-read barrier.
 - Always order the load before the first in-place read with a `BY_REGION` barrier.
 - On Qualcomm proprietary drivers, use two subpasses for single-sample passes with at least
   one colour attachment. This avoids the Adreno FlexRender direct-mode and GMEM mismatch
@@ -385,10 +406,13 @@ to fall back to non-coherent `HOST_VISIBLE` memory types (preferring `HOST_CACHE
 `aarch64` Android with `VK_DRIVER_ID_ARM_PROPRIETARY` when `Shared` coherence is active
 and `vkMapMemory` maps the imported pages in-place at the caller's pointer (leveraging
 ARMv8/v9 PIPT data caches so `Coherence` flush/invalidate covers cross-process `memfd`
-aliases). `gpu/patches/reims-vgpu` extends `EscapedCopies` `use_heap` declarations to
-direct non-coherent imports so escaped GPU-address-only accesses receive submission flush
-and completion invalidate without CPU copy-in. All other platforms and drivers keep the
-`HOST_COHERENT`-only requirement and copy fallback.
+aliases). Other platforms and drivers keep the `HOST_COHERENT` requirement and copy fallback.
+
+For direct non-coherent imports, `EscapedCopies` needs no CPU copy. A command that
+can read through an address outside its bindings declares the block with
+`declare_read_block` for a flush before submission. A possible write uses `use_heap`
+and also invalidates the block on completion. Declaring a heap alone costs no cache
+maintenance. Bound buffers and textures still name their own ranges.
 
 `logicOp` and `dualSrcBlend` are optional too in iDroid's metal2vulkan profile. A driver
 without them (Mali-G720 and Immortalis-G925 report neither) is above the floor where it meets
@@ -418,17 +442,19 @@ non-indexed draws whose vertex shader reads draw bases.
 The runtime renders into `RGB8_444_2P` and `RGB8_420_2P` through an `RGBA16Float`
 image allocated on first use. For [4:2:0](https://github.com/steelbrain/metal2vulkan/pull/57),
 the store writes the green plane at full size and averages blue and red over each
-2 × 2 group for the other plane. The converted `YCBCR8_420_2P` and `YCBCR8_444_2P`
-formats support reading and sampling. On Adreno 840 the [integer conversion
+2 × 2 group for the other plane. A render target of `RGB8_420_2P` needs even
+dimensions. The converted `YCBCR8_420_2P`, `YCBCR8_444_2P` and `YCBCR10_420_2P`
+formats also render through a float image. A store converts its colours back
+to the planes using the texture's range and matrix. On Adreno 840 the [integer conversion
 fix](https://github.com/steelbrain/metal2vulkan/pull/55) covers reads, nearest samples
 and gathers. Linear filtering uses the device's plane samples.
 
 Photos requests `ShaderRead | ShaderWrite | RenderTarget` on a two-plane photo.
 Camera requests `ShaderWrite | RenderTarget | PixelFormatView` on an `RGB8_420_2P`
 target. The [texture keeps the declared usage](https://github.com/steelbrain/metal2vulkan/pull/60).
-Its planes support reads, and the two RGB formats support rendering. A shader
-write through a slot still lacks a storage element. A converted format can be read
-with render usage declared, but a pass into it fails.
+Its planes support reads. A shader write through a slot still lacks a storage
+element. A converted 4:2:0 texture of odd width or height can be created and read,
+but the runtime refuses a render pass into it.
 
 For a WebKit mask that multiplies an `RGB10A8_2P_XR10` destination, the
 [fixed-function blend](https://github.com/steelbrain/metal2vulkan/pull/58)
@@ -438,9 +464,28 @@ With destination codes `(512, 256, 984, 191)` and a mask of
 `(1.25, 0.25, -0.25, 0.5)`, that path on Adreno 840 and native Metal on M4 Pro
 both produced `(544, 352, 234, 96)`. The alpha plane blends separately.
 
+When host pages need a copy, binding a vertex or fragment buffer syncs the
+whole buffer, including the bytes before the binding offset. A draw marks
+only the active pipeline's writable slots for writeback. Upstream's
+[block check](https://github.com/steelbrain/reims-vgpu/pull/273) can also
+rule out writes to an entire block. The first writable use of each 4 KiB
+chunk still needs a snapshot even when the bytes match.
+
+A `replaceRegion:` upload through a staging buffer can return before the GPU
+finishes the blit. With `COMMIT_ORDER` and `SURFACE_ORDER`, the copy queue
+signals its timeline and each other queue waits on the GPU for the latest
+published upload. Commit order alone let a concurrent `metaltri` reader on
+Adreno 840 see the previous pixels. The bundle waits for completion on the
+CPU for readback, shared exports, reserve reuse and uploads it cannot publish.
+
 A `set_bytes` copy read as a 64-bit integer exposed a separate compiler issue on
 Adreno 840. See [splitting a 64-bit integer on Adreno 840](../docs/gpu/adreno-integer-words.md)
 for the two Vulkan operations that separate the words without losing bits.
+
+On Linux and Android the completion thread can wait on a submission's
+`SYNC_FD` and a host wakeup `eventfd`. This avoids busy polling in some
+drivers' timeline waits. The thread uses the timeline wait when it needs to
+watch event semaphores or the device cannot export a fence for that submission.
 
 ## What does not work yet
 
@@ -452,8 +497,9 @@ for the two Vulkan operations that separate the words without losing bits.
   an Adreno shader compiler crash, and shaders that read the attachment they draw into;
   RenderBox has not yet been re-tested with the in-place read fixes above).
 - Core Animation's compute kernels are slow on Adreno (an imageblock is emulated with
-  threadgroup memory and barriers). Its blurs are switched to render passes for that; the
-  backdrop's capture and the variable blur still run as kernels.
+  threadgroup memory and barriers). Its blurs, and its variable blurs' base-mip copy and
+  downsample, are switched to render passes for that (on a Mali-G715 one variable-blur kernel
+  pass took 9 to 16 ms); the backdrop's capture still runs as a kernel.
   `tests/guest/metalblur.m` times one of the kernels by itself.
 - On Adreno 840, linear sampling of `YCBCR8_444_2P` at 3840 × 2160 can exceed the
   runtime test's tolerance of 1.5/2048 at a texel centre. At (31, 0), a standalone Vulkan

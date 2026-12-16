@@ -20,7 +20,6 @@ A frame crosses the host in stages, each on a thread that wakes for it:
 | `m2v-submit`, `m2v-complete` | the library's submissions and their completions |
 | `gpu-service` | the host's own service thread (the accelerator's interrupt work) |
 | `display-link` | the display relay's |
-| `gpu-client-N` | the request thread of one accepted connection (one connection per guest process) |
 
 The library's background shader compile pool shares the window thread's prefix
 (`reims-vgpu.grap…`), so the names are matched as a list, not as a prefix of the process.
@@ -28,19 +27,15 @@ A frame's threads are placed:
 
 - once as the host starts, after the device is up (`perf_.apply_placement()` in `start`, which
   runs once, before the listener accepts its first connection);
-- once for `gpu-service`, as that thread starts;
-- once for each `gpu-client-N` connection thread, as the thread names itself, and its record is
-  dropped when the connection ends (the scan waits
-  500 ms between looks, and a client accepted during that wait is not seen by a later scan
-  until another `QueueCreate` succeeds, or never on a process that only waits on frames);
+- once for `gpu-service`, as that thread starts: it is placed directly after the rename,
+  independent of the scan's 500 ms wait, so a startup scan that saw the thread before it was named
+  cannot leave it unplaced;
 - and then on every `QueueCreate` that succeeds, which bursts when the guest's renderer starts.
 
 The scan over `/proc/self/task` is what costs: a phone takes a few milliseconds to walk it, and
 a burst of queue creations would pay that per queue for the same answer. So a full scan waits
 500 ms after the last, the first always scans, and a thread that has taken the placement is not
-asked again unless its TID now names a different thread. A thread the host itself starts is not
-waiting for a scan: `GpuPerf::place_thread` places it on the spot under the same lock and records
-it in the same map, so the next scan finds it already placed.
+asked again unless its TID now names a different thread.
 
 ## Reading the clusters
 

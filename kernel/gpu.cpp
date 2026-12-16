@@ -732,23 +732,6 @@ void reset() {
   give_back();
 }
 
-bool reset_on_exit() {
-  {
-    std::unique_lock<std::mutex> hold(g_calls_lock, std::try_to_lock);
-    if (hold.owns_lock()) g_calls = {};
-  }
-  std::unique_lock<std::mutex> hold(g_lock, std::try_to_lock);
-  if (!hold.owns_lock()) return false;
-  g_opens = 0;
-  g_window = 0;
-  if (!g_host.empty()) {
-    end_client();
-    return true;
-  }
-  give_back();
-  return true;
-}
-
 void before_fork() { g_plain_lock.lock(); }
 
 void after_fork(bool child) {
@@ -763,11 +746,6 @@ void reset_after_fork() {
   new (&g_plain_lock) std::mutex();
   close_plain();  // also called on execve without a fork
   new (&g_ram_lock) std::mutex();
-  // Drop any inherited surface RAM fd so spawn file actions (e.g. CLOEXEC_DEFAULT)
-  // cannot close or reassign it under the child; the child reacquires one on demand.
-  if (g_ram_fd >= 0) ::close(g_ram_fd);
-  g_ram_fd = -1;
-  g_ram_size = 0;
   new (&g_calls_lock) std::mutex();
   g_calls = {};
   if (g_host.empty()) {
@@ -957,6 +935,22 @@ bool event_wait(uint64_t name, uint64_t value, uint32_t timeout_ms) {
 
 void event_signal(uint64_t name, uint64_t value) { display_call(gpulink::kEventSignal, {name, value}); }
 
+gpulink::SwapResult swap_surface(uint32_t surface, uint64_t since_ns, uint64_t period_ns,
+                                 uint64_t wait_name, uint64_t wait_value, uint32_t timeout_ms,
+                                 uint64_t signal_name, uint64_t signal_value) {
+  uint64_t out = 0;
+  const int32_t result = display_call(gpulink::kSwap, {surface, since_ns, period_ns, wait_name,
+                                                       wait_value, timeout_ms, signal_name, signal_value}, &out);
+  if (result == kIOReturnUnsupported) return gpulink::SwapResult::Separate;
+  // A lost reply may follow a completed present. Do not replay it.
+  if (result != 0 || !out) {
+    // Recheck the producer before the panel reads the surface.
+    event_wait(wait_name, wait_value, timeout_ms);
+    return gpulink::SwapResult::Panel;
+  }
+  return static_cast<gpulink::SwapResult>(out);
+}
+
 bool present_surface(uint32_t surface, bool* copied, uint64_t since_ns, uint64_t period_ns) {
   uint64_t out = 0;
   const bool shown = display_call(gpulink::kPresent, {surface, since_ns, period_ns}, &out) == 0;
@@ -978,13 +972,6 @@ bool surface_ram(int* fd, uint64_t* size) {
       std::vector<uint8_t> bytes;
       int file = -1;
       if (exchange(link, rq, nullptr, rp, bytes, &file) && rp.result == 0 && file >= 0 && rp.out[0] != 0) {
-        if (file < fileport::kPrivate) {
-          const int high = fcntl(file, F_DUPFD_CLOEXEC, fileport::kPrivate);
-          if (high >= 0) {
-            ::close(file);
-            file = high;
-          }
-        }
         g_ram_fd = file;
         g_ram_size = rp.out[0];
       } else if (file >= 0) {

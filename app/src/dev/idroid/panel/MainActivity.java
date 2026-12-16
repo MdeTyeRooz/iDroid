@@ -165,6 +165,11 @@ public final class MainActivity extends Activity {
     };
 
     @Override
+    protected void attachBaseContext(android.content.Context base) {
+        super.attachBaseContext(AppLanguage.wrap(base));
+    }
+
+    @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         visible = self;
@@ -686,6 +691,10 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (!isFinishing() && AppLanguage.needsRefresh(this)) {
+            recreate();
+            return;
+        }
         resumed = true;
         syncMacDisplay();
         if (quickActions != null) quickActions.setActive(!isInPictureInPictureMode());
@@ -809,10 +818,20 @@ public final class MainActivity extends Activity {
                     if (!startLink.stopped()) homeReady.start();
                 }
             }
-            if (state == Kernel.State.FAILED)
+            if (state == Kernel.State.FAILED) {
                 panel.setStatus(Device.current(app).words(app.getString(R.string.status_failed)).toString(),
-                        app.getString(R.string.status_failed_detail));
-            else if (first) {
+                        Kernel.gpuRequired() ? Device.current(app).words(app.getString(R.string.gpu_required)).toString()
+                                : app.getString(R.string.status_failed_detail));
+                // The guide's GPU step says what the device lacks, and is where CPU rendering
+                // can be chosen: a system installed by a version that drew on the CPU unasked.
+                if (Kernel.gpuRequired()) runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    startActivity(new android.content.Intent(app, SetupActivity.class).putExtra(SetupActivity.GPU_STEP, true)
+                            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+                                    | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK));
+                    finish();
+                });
+            } else if (first) {
                 panel.clearFailure();  // a first boot on its way is not the failure the last one left
                 panel.setStatus(app.getString(R.string.status_first_boot), app.getString(R.string.status_first_boot_detail));
             }
@@ -871,27 +890,10 @@ public final class MainActivity extends Activity {
         // but do not hold this activity and its panel for the full five minutes.
         final java.lang.ref.WeakReference<MainActivity> owner = self;
         bootWatch = new Thread(() -> {
-            long[] gpuLogOffset = {0};  // gpu-host.log checked up to here: a poll with no new bytes reads nothing
             for (int i = 0; i < 150; i++) {
                 android.os.SystemClock.sleep(2000);
                 if (boot != Kernel.generation()) return;
-                boolean ended = Kernel.ended();
-                // The GPU's device was lost: every command buffer fails from then on, the screen
-                // keeps its last frame and the guest itself never ends, so nothing else says so.
-                // Only a fresh boot brings a device back (a lost one cannot be adopted again).
-                // A boot without the GPU host ran none of its work, and its log is the last one's.
-                BootStats stats = Kernel.stats;
-                if (!ended && stats != null && stats.gpu && Gpu.lostDevice(Kernel.home(app), gpuLogOffset)) {
-                    Kernel.report(boot, () -> {
-                        MainActivity a = owner.get();
-                        if (a != null) a.panel.showFailure(
-                                Device.current(app).words(app.getString(R.string.status_failed)).toString(),
-                                "GPU: device lost");
-                    });
-                    Kernel.end(boot);  // unless a later boot took over
-                    return;
-                }
-                if (!ended) continue;
+                if (!Kernel.ended()) continue;
                 Kernel.report(boot, BackgroundService::stop);  // this boot's system is gone
                 if (owner.get() == null) return;
                 String why = Kernel.why(app);
