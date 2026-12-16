@@ -3833,6 +3833,16 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       uint64_t ool_addr = rd.u64();
       uint64_t ool_out = rd.u64();
       uint64_t ool_written = 0;
+      auto method_reply = [&](const void* data, uint32_t size, const std::vector<uint64_t>& values) {
+        // Swaps and GPU calls take this path every frame. Reserve both counts, the padded
+        // in-band result, the scalars and the OOL size once, after the method sized its reply.
+        const size_t padded = (size_t{size} + 3) & ~size_t{3};
+        out.payload.reserve(4 + padded + 4 + 8 * scalar_out + 8);
+        out.inband(data, size);
+        out.u32(scalar_out);
+        if (scalar_out) out.append(values.data(), 8 * scalar_out);
+        out.u64(ool_written);
+      };
       if (event_port) {
         if (scalar_out > 16) scalar_out = 16;
         std::vector<uint64_t> oscal(scalar_out);
@@ -3843,10 +3853,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           out.ret = r;
           return true;
         }
-        out.inband(nullptr, 0);
-        out.u32(scalar_out);
-        for (uint32_t k = 0; k < scalar_out; ++k) out.u64(oscal[k]);
-        out.u64(0);  // ool_output_size
+        method_reply(nullptr, 0, oscal);
         return true;
       }
       const Connection cn = *conn;
@@ -4296,10 +4303,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         out.ret = kIOReturnUnsupported;
         return true;
       }
-      out.inband(obytes.data(), inband_out);
-      out.u32(scalar_out);
-      for (uint32_t k = 0; k < scalar_out; ++k) out.u64(oscal[k]);
-      out.u64(ool_written);  // ool_output_size
+      method_reply(obytes.data(), inband_out, oscal);
       return true;
     }
     default:

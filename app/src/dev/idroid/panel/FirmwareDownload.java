@@ -24,6 +24,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -300,7 +301,7 @@ final class FirmwareDownload {
     private List<Member> plan() throws IOException {
         etag = null;
         long tailFrom = FirmwareRange.tailStart(device.ipswSize, 65536);
-        byte[] tail = get(tailFrom, (int) (device.ipswSize - tailFrom));  // also takes the archive's ETag, which later ranges are bound to
+        byte[] tail = get(tailFrom, (int) (device.ipswSize - tailFrom));  // also takes the archive's strong ETag, if any
         ByteBuffer b = ByteBuffer.wrap(tail).order(ByteOrder.LITTLE_ENDIAN);
         int eocd = -1;
         for (int i = tail.length - 22; i >= 0; i--)
@@ -666,10 +667,11 @@ final class FirmwareDownload {
             if (code == 501)
                 throw new Failed("HTTP 501: the server does not support this request. Try another network or a local IPSW.", false);
             if (code != 206) throw new IOException("HTTP " + code);
-            if (!FirmwareRange.sameArchive(FirmwareRange.singleContentRange(c.getHeaderFields()),
+            Map<String, List<String>> headers = c.getHeaderFields();
+            if (!FirmwareRange.sameArchive(FirmwareRange.singleContentRange(headers),
                     device.ipswSize, from, to))
                 throw new Failed("the firmware on Apple's server is not the expected one", false);
-            if (etag == null) etag = c.getHeaderField("ETag");
+            if (etag == null) etag = FirmwareRange.strongETag(headers);
             return c;
         } catch (IOException e) {
             connections.remove(c);

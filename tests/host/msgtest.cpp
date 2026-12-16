@@ -804,6 +804,34 @@ int main() {
     ipc::mk_timer_destroy(t2);
   }
 
+  // Overflow the timer list. The tail must still fire while it doesn't fit, then
+  // survive a rebuild, including when it is unarmed during that scan.
+  {
+    uint32_t timers[258];
+    for (auto& t : timers) t = ipc::mk_timer_create();
+    auto fires = [](uint32_t t) {
+      if (ipc::mk_timer_arm(t, g_test_abs_time.load())) return false;
+      uint8_t buf[128];
+      trap::Ctx ctx{};
+      ipc::MsgArgs m{};
+      m.options = 2 | 0x100;  // MACH_RCV_MSG | MACH_RCV_TIMEOUT
+      m.buf = reinterpret_cast<uint64_t>(buf);
+      m.rcv_size = sizeof buf;
+      m.rcv_name = t;
+      m.timeout_ms = 1000;
+      return ipc::mach_msg(ctx, m) == ipc::MACH_MSG_SUCCESS && !ipc::peek(t, nullptr);
+    };
+    check(fires(timers[257]) && fires(timers[256]), "timer ports past the list still fire");
+    ipc::mk_timer_destroy(timers[0]);
+    ipc::mk_timer_destroy(timers[1]);
+    check(fires(timers[2]) && fires(timers[257]), "unarmed timer survives timer list rebuild");
+    for (int i = 2; i < 257; ++i) ipc::mk_timer_destroy(timers[i]);
+    uint32_t added = ipc::mk_timer_create();
+    check(fires(added) && fires(timers[257]), "new and surviving timers fire after churn");
+    ipc::mk_timer_destroy(added);
+    ipc::mk_timer_destroy(timers[257]);
+  }
+
   // Destination send-right accounting (p.srights) across mach_msg, kernel_send,
   // MACH_RCV_TOO_LARGE, copyin_msg failure, kill_port, and synthetic kernel messages.
   {

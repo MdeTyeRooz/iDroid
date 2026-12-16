@@ -46,13 +46,16 @@ final class BootStats {
 
     synchronized void endRestart() { restarting = false; }
 
-    // 解码开关由 Kernel 单独提取。其余选项中 --no-qos-nice 不带值，不能跳过下一项。
+    // Value-less ikernel flags from kernel/main.cpp; every other option takes one value.
     static int optionWidth(String arg) {
-        return "--no-qos-nice".equals(arg) ? 1 : 2;
+        return ("--no-qos-nice".equals(arg)
+                || "--pacga-trap".equals(arg)
+                || "--avc-decoder".equals(arg)
+                || "--hevc-decoder".equals(arg)) ? 1 : 2;
     }
 
-    // ikernel takes option/value pairs up to the guest executable (kernel/main.cpp).
-    // The only exception is --no-qos-nice, which takes no value.
+    // ikernel takes option/value pairs up to the guest executable (kernel/main.cpp),
+    // except the value-less flags listed in optionWidth.
     static boolean requestsGpu(java.util.List<String> command) {
         boolean gpu = false;
         for (int i = 1; i + 1 < command.size(); ) {

@@ -370,6 +370,13 @@ public final class SettingsActivity extends Activity {
                         prefs.edit().putBoolean(MainActivity.NAV_BAR, checked).apply();
                         button.post(this::render);
                     });
+            boolean room = prefs.getBoolean(MainActivity.STATUS_ROOM, false);
+            ui.switchRow(g, getString(R.string.settings_status_room),
+                    getString(room ? R.string.settings_status_room_on : R.string.settings_status_room_off), room,
+                    (button, checked) -> {
+                        prefs.edit().putBoolean(MainActivity.STATUS_ROOM, checked).apply();
+                        button.post(this::render);
+                    });
         }
         if (current == Device.PAD) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
@@ -402,7 +409,7 @@ public final class SettingsActivity extends Activity {
             PhoneDisplay display = Device.phoneDisplay(this, prefs.getInt(PhoneDisplay.WIDTH, 390),
                     prefs.getInt(PhoneDisplay.SCALE, 3));
             LinearLayout screen = group(getString(R.string.phone_display));
-            row(screen, getString(R.string.phone_zoom), getString(R.string.phone_points, display.points),
+            row(screen, getString(R.string.phone_zoom), pointsLabel(display.points),
                     v -> chooseDisplay(prefs, display, true));
             row(screen, getString(R.string.phone_quality), qualityLabel(display),
                     v -> chooseDisplay(prefs, display, false));
@@ -427,7 +434,10 @@ public final class SettingsActivity extends Activity {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
             ui.switchRow(g, getString(R.string.panel_guest), getString(R.string.panel_guest_detail),
                     prefs.getBoolean(WindowBrightness.GUEST, false),
-                    (button, checked) -> prefs.edit().putBoolean(WindowBrightness.GUEST, checked).apply());
+                    (button, checked) -> {
+                        prefs.edit().putBoolean(WindowBrightness.GUEST, checked).apply();
+                        MainActivity.refreshBrightnessFromPrefs();
+                    });
         }
         if (current == Device.MAC) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
@@ -845,6 +855,12 @@ public final class SettingsActivity extends Activity {
         }, "delete system files").start();
     }
 
+    /** A width in points, and whether at 3× it is this screen's resolution. */
+    private String pointsLabel(int points) {
+        return getString(Device.phoneDisplay(this, points, 3).nativeFit()
+                ? R.string.phone_points_native : R.string.phone_points, points);
+    }
+
     /** A backing scale and its pixels; at 2× iOS has no status-bar layout, so the clock is not shown. */
     private String qualityLabel(PhoneDisplay mode) {
         if (mode.quality == PhoneDisplay.AUTO) return getString(R.string.phone_quality_auto);
@@ -859,7 +875,7 @@ public final class SettingsActivity extends Activity {
         for (int i = 0; i < choices.length; i++) {
             int n = choices[i];
             if (n == (zoom ? current.points : current.quality)) checked = i;
-            labels[i] = zoom ? getString(R.string.phone_points, n)
+            labels[i] = zoom ? pointsLabel(n)
                     : qualityLabel(Device.phoneDisplay(this, current.points, n));
         }
         ui.choose(getString(zoom ? R.string.phone_zoom : R.string.phone_quality), labels, checked, which -> {

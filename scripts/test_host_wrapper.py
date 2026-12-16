@@ -30,6 +30,7 @@ EXPECTED_HOST_ORDER = [
     "sensorstest",
     "msgtest",
     "memobjtest",
+    "identitytest",
     "iokittest",
     "scalertest",
     "signtest",
@@ -40,6 +41,7 @@ EXPECTED_HOST_ORDER = [
     "framepacetest",
     "peerwatchtest",
     "keventidletest",
+    "keventdeletetest",
     "keventservicetest",
     "vulkanadapttest",
     "gpuperftest",
@@ -57,6 +59,7 @@ EXPECTED_HOST_ORDER = [
     "inocachetest",
     "procpathtest",
     "fchmodexttest",
+    "coalitionpolicytest",
     "workqtest",
     "locktest",
 ]
