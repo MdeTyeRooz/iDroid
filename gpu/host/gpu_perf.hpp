@@ -42,6 +42,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <mutex>
 #include <string>
@@ -184,10 +185,7 @@ inline GpuPlan gpu_plan(const std::vector<GpuPolicy>& policies, const std::vecto
 class GpuPerf {
  public:
   // A thread of this process, by the name the kernel gives it (its comm).
-  struct Thread {
-    int32_t tid = 0;
-    std::string comm;
-  };
+  using Thread = FrameHint::Thread;
 
   // What the platform gives and a test does not: the CPU's policies, the CPUs this process may
   // run on, this process's threads, the two calls that place one, and a clock.
@@ -262,24 +260,42 @@ class GpuPerf {
     boosted_.erase(tid);
   }
 
+  // A queue can outlive several generations of ring and lane workers. Ask the listener
+  // to pick up late workers while frames are flowing, even without another QueueCreate.
+  // A single picture, or a 10 Hz idle panel, does not start periodic /proc scans.
+  bool refresh_due() {
+    using namespace std::chrono;
+    const auto now = duration_cast<nanoseconds>(seams_.now().time_since_epoch()).count();
+    const auto last = last_frame_ns_.exchange(now, std::memory_order_relaxed);
+    if (last < 0 || !FrameHint::active_interval(now - last)) return false;
+    int64_t next = next_refresh_ns_.load(std::memory_order_relaxed);
+    return now >= next && next_refresh_ns_.compare_exchange_strong(
+        next, now + duration_cast<nanoseconds>(kScanInterval).count(), std::memory_order_relaxed);
+  }
+
   // Each thread of this process whose work is a frame's. QueueCreate bursts call this often: a
   // full scan waits 500 ms after the last (the first always scans), and a thread it has placed is
   // not placed again unless its TID now names another thread.
-  void apply_placement() {
-    std::lock_guard<std::mutex> hold(lock_);
+  void apply_placement(FrameHint* hint = nullptr) {
+    // A concurrent scan is already taking care of this request. Queue creation
+    // must not wait behind a scan the listener started for a previous frame.
+    std::unique_lock<std::mutex> hold(lock_, std::try_to_lock);
+    if (!hold) return;
     plan_locked();
     const auto now = seams_.now();
-    if (!placed_at_.time_since_epoch().count() || now - placed_at_ >= std::chrono::milliseconds(500))
-      placed_at_ = now;
-    else
-      return;
+    if (placed_at_.time_since_epoch().count() && now - placed_at_ < kScanInterval) return;
+    placed_at_ = now;
+    next_refresh_ns_.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        (now + kScanInterval).time_since_epoch()).count(), std::memory_order_relaxed);
     std::unordered_set<int32_t> live;
-    for (const Thread& t : seams_.threads()) {
+    auto threads = seams_.threads();
+    for (const Thread& t : threads) {
       live.insert(t.tid);
       place_one_locked(t);
     }
     for (auto it = boosted_.begin(); it != boosted_.end();)
       if (live.count(it->first)) ++it; else it = boosted_.erase(it);
+    if (hint) hint->offer_threads(std::move(threads));
   }
 
   // Whether `comm` is a thread whose work is a frame's: listed by name, because Linux truncates a
@@ -480,5 +496,7 @@ class GpuPerf {
   // Under lock: each thread already given render priority, by the name it had: a thread whose TID
   // the kernel gives to another is not mistaken for the one that had it.
   std::unordered_map<int32_t, std::string> boosted_;
+  static constexpr auto kScanInterval = std::chrono::milliseconds(500);
+  std::atomic<int64_t> last_frame_ns_{-1}, next_refresh_ns_{0};
   std::chrono::steady_clock::time_point placed_at_{};  // under lock: the last full scan
 };

@@ -54,6 +54,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -355,6 +356,16 @@ struct Client {
 
 class Host {
  public:
+  // The listener handles the scan so reading /proc never holds up a present.
+  int placement_fd() const { return placement_fd_; }
+  void refresh_placement() {
+    uint64_t requests;
+    if (read(placement_fd_, &requests, sizeof requests) == sizeof requests) apply_placement();
+  }
+  void apply_placement() {
+    perf_.apply_placement(g_frame_hint && placement_fd_ >= 0 ? &frame_hint_ : nullptr);
+  }
+
   bool start(DisplayOut* display, uint64_t surface_ram_bytes) {
     display_out_ = display;
     RvgMemoryRange ram_range = {};
@@ -468,7 +479,7 @@ class Host {
     say("surfaces: %s (surface RAM %llu MiB, linear textures' rows aligned to %u bytes)",
         surfaces_in_place_ ? "in place, cached" : "copied", (unsigned long long)(ram_size_ >> 20),
         info.version == RGFX_DEVICE_INFO_VERSION ? info.min_linear_alignment_bgra8 : 0);
-    perf_.apply_placement();
+    apply_placement();
     return true;
   }
 
@@ -876,7 +887,7 @@ class Host {
     {
       int32_t tid = static_cast<int32_t>(syscall(SYS_gettid));
       perf_.place_thread(tid, "gpu-service");
-      perf_.apply_placement();
+      apply_placement();
     }
     const uint64_t data = RGFX_CONTROL_RING_DATA_SIZE;
     uint64_t serviced = 0;
@@ -1867,7 +1878,7 @@ class Host {
             queues_changed_.notify_all();
           }
         } else {
-          perf_.apply_placement();
+          apply_placement();
         }
         out[0] = status;
         if (flagged) out[1] = granted;
@@ -3469,20 +3480,18 @@ class Host {
       say("the display: no copy of surface %u's present after %d ms (%llu so far)", surface, kPresentDrawnMs,
           (unsigned long long)presents_not_drawn_.load());
     hold.unlock();
+    if (drawn && placement_fd_ >= 0 && perf_.refresh_due()) {
+      const uint64_t request = 1;
+      // Best effort. A full eventfd already has a request pending.
+      (void)write(placement_fd_, &request, sizeof request);
+    }
     if (since_ns && period_ns && g_frame_hint) {
       struct timespec ts;
       clock_gettime(CLOCK_MONOTONIC, &ts);
       const uint64_t now = static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
       if (now > since_ns)
         frame_hint_.report(static_cast<int64_t>(now - since_ns), static_cast<int64_t>(period_ns),
-                           static_cast<int64_t>(since_ns), drawn);
-      // Pick up lazily spawned frame/vGPU threads (rvg-lane-*, rvg-ring0-*, rvg-helper*) that
-      // appear after QueueCreate or within apply_placement()'s 500 ms cooldown.
-      static std::atomic<uint64_t> last_placement_ns{0};
-      uint64_t prev = last_placement_ns.load(std::memory_order_relaxed);
-      if (now - prev >= 2000000000ull &&
-          last_placement_ns.compare_exchange_strong(prev, now, std::memory_order_relaxed))
-        perf_.apply_placement();
+                           static_cast<int64_t>(since_ns), drawn, placement_fd_ >= 0);
     }
     return kIOReturnSuccess;
   }
@@ -3697,6 +3706,7 @@ class Host {
   std::mutex size_cache_lock_;
   std::unordered_map<SizeDescKey, RgfxSizeAndAlign, SizeDescHash> size_cache_cur_, size_cache_prev_;
   GpuPerf perf_{say};
+  const int placement_fd_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
   PeerWatcher peers_;
 };
 
@@ -3878,7 +3888,7 @@ int main(int argc, char** argv) {
     addr.sun_path[0] = 0;
   else
     unlink(path);
-  int listener = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+  int listener = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
   if (listener < 0 || bind(listener, reinterpret_cast<sockaddr*>(&addr), addr_len) != 0 ||
       listen(listener, 64) != 0) {
     say("cannot listen on %s: %s", path, strerror(errno));
@@ -3906,10 +3916,20 @@ int main(int argc, char** argv) {
       }
   }).detach();
   say("listening on %s", path);
+  // A missing eventfd leaves the original startup and QueueCreate scans in place.
+  pollfd wake[] = {{listener, POLLIN, 0}, {host.placement_fd(), POLLIN, 0}};
   for (;;) {
+    if (poll(wake, 2, -1) < 0) {
+      if (errno == EINTR) continue;
+      say("poll: %s", strerror(errno));
+      return 1;
+    }
+    if (wake[1].revents & POLLIN) host.refresh_placement();
+    if (wake[1].revents & (POLLERR | POLLHUP | POLLNVAL)) wake[1].fd = -1;
+    if (!wake[0].revents) continue;
     int fd = accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
     if (fd < 0) {
-      if (errno == EINTR) continue;
+      if (errno == EINTR || errno == EAGAIN) continue;
       say("accept: %s", strerror(errno));
       return 1;
     }

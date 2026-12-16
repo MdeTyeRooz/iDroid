@@ -1778,64 +1778,69 @@ void become_task(int t) {
 }
 
 void task_destroy(int t, int32_t pid) {
-  IpcHold h;
-  if (t < 0 || t >= kMaxTasks) return;
-  Task& tk = g->tasks[t];
-  if (!tk.used || tk.pid != pid) return;
-  Entry* tbl = names(t);
-  uint32_t hi = tk.name_hi;
-  if (hi > kMaxNames) hi = kMaxNames;
-  for (uint32_t i = 0x10; i < hi; ++i) {
-    Entry& e = tbl[i];
-    if (!e.used) continue;
-    uint32_t ep = e.port;
-    uint32_t ep_gen = e.port_gen;
-    bool was_pset = e.pset;
-    bool was_recv = e.recv;
-    uint32_t send_urefs = e.send_urefs;
-    uint32_t sonce = e.sonce;
-    NotifyRef dn = e.dn_notify;
-    detach_dn_notify(t, i, e);
-    clear_rev(t, ep, i);
-    e = {};
-    if (was_pset) {
-      destroy_set(ep, false);
-    } else {
-      if (was_recv && port_alive(ep, ep_gen)) kill_port(ep, false);
-      // If a port-destroyed notification kept the port alive, still drop this task's send rights.
-      if (send_urefs && port_alive(ep, ep_gen)) {
-        for (uint32_t k = 0; k < send_urefs; ++k) drop_send(ep);
+  bool destroyed = false;
+  {
+    IpcHold h;
+    if (t < 0 || t >= kMaxTasks) return;
+    Task& tk = g->tasks[t];
+    if (!tk.used || tk.pid != pid) return;
+    Entry* tbl = names(t);
+    uint32_t hi = tk.name_hi;
+    if (hi > kMaxNames) hi = kMaxNames;
+    for (uint32_t i = 0x10; i < hi; ++i) {
+      Entry& e = tbl[i];
+      if (!e.used) continue;
+      uint32_t ep = e.port;
+      uint32_t ep_gen = e.port_gen;
+      bool was_pset = e.pset;
+      bool was_recv = e.recv;
+      uint32_t send_urefs = e.send_urefs;
+      uint32_t sonce = e.sonce;
+      NotifyRef dn = e.dn_notify;
+      detach_dn_notify(t, i, e);
+      clear_rev(t, ep, i);
+      e = {};
+      if (was_pset) {
+        destroy_set(ep, false);
+      } else {
+        if (was_recv && port_alive(ep, ep_gen)) kill_port(ep, false);
+        // If a port-destroyed notification kept the port alive, still drop this task's send rights.
+        if (send_urefs && port_alive(ep, ep_gen)) {
+          for (uint32_t k = 0; k < send_urefs; ++k) drop_send(ep);
+        }
       }
+      if (sonce && port_alive(ep, ep_gen))
+        for (uint32_t k = 0; k < sonce; ++k) notify_send_once(ep);
+      if (notify_alive(dn) && g->ports[dn.port].recv_task != t)
+        notify(dn, 65 /*MACH_NOTIFY_PORT_DELETED*/, name_of(i));
     }
-    if (sonce && port_alive(ep, ep_gen))
-      for (uint32_t k = 0; k < sonce; ++k) notify_send_once(ep);
-    if (notify_alive(dn) && g->ports[dn.port].recv_task != t)
-      notify(dn, 65 /*MACH_NOTIFY_PORT_DELETED*/, name_of(i));
+    for (uint32_t i = 0; i < 0x10; ++i) {
+      Entry& e = tbl[i];
+      if (!e.used) continue;
+      NotifyRef dn = e.dn_notify;
+      detach_dn_notify(t, i, e);
+      clear_rev(t, e.port, i);
+      e = {};
+      if (notify_alive(dn) && g->ports[dn.port].recv_task != t)
+        notify(dn, 65 /*MACH_NOTIFY_PORT_DELETED*/, name_of(i));
+    }
+    for (int i = 0; i < 16; ++i) drop_send(tk.special[i]);
+    for (int i = 0; i < 3; ++i) drop_send(tk.registered[i]);
+    // Its threads and semaphores go with it (whoever else holds a right has a dead name).
+    while (uint32_t id = tk.owned_head) {
+      owner_unlink(id);
+      kill_port(id);
+    }
+    tk.owned = 0;
+    tk.reclaim_addr = 0;
+    tk.reclaim_size = 0;
+    kill_port(tk.task_port);
+    kill_port(tk.task_name_port);
+    tk.used = false;
+    memobj::task_gone(t);
+    destroyed = true;
   }
-  for (uint32_t i = 0; i < 0x10; ++i) {
-    Entry& e = tbl[i];
-    if (!e.used) continue;
-    NotifyRef dn = e.dn_notify;
-    detach_dn_notify(t, i, e);
-    clear_rev(t, e.port, i);
-    e = {};
-    if (notify_alive(dn) && g->ports[dn.port].recv_task != t)
-      notify(dn, 65 /*MACH_NOTIFY_PORT_DELETED*/, name_of(i));
-  }
-  for (int i = 0; i < 16; ++i) drop_send(tk.special[i]);
-  for (int i = 0; i < 3; ++i) drop_send(tk.registered[i]);
-  // Its threads and semaphores go with it (whoever else holds a right has a dead name).
-  while (uint32_t id = tk.owned_head) {
-    owner_unlink(id);
-    kill_port(id);
-  }
-  tk.owned = 0;
-  tk.reclaim_addr = 0;
-  tk.reclaim_size = 0;
-  kill_port(tk.task_port);
-  kill_port(tk.task_name_port);
-  tk.used = false;
-  memobj::task_gone(t);
+  if (destroyed) iosurface::task_gone(t, pid);
 }
 
 void set_reclaim_buffer(uint64_t addr, uint64_t size) {
@@ -2472,6 +2477,61 @@ int port_get_refs(int task, uint32_t name, uint32_t right, uint32_t* refs) {
     case 4: *refs = e->dead_urefs; break;
     default: return 18;  // KERN_INVALID_VALUE
   }
+  return 0;
+}
+
+int port_destroy(int task, uint32_t name, int32_t expected_pid) {
+  IpcHold h;
+  if (task < 0 || task >= kMaxTasks || !g->tasks[task].used ||
+      (expected_pid >= 0 && g->tasks[task].pid != expected_pid))
+    return 16;  // KERN_INVALID_TASK
+  if (!name || name == kDead) return 0;
+  Entry* e = entry_in(task, name);
+  if (!e) return 15;  // KERN_INVALID_NAME
+  // Task self is pinned in XNU (KERN_INVALID_CAPABILITY). Host/host_priv/clock stay
+  // pinned here because host_self_trap returns the fixed name without adding a ref
+  // (unlike XNU, which would destroy the name).
+  if (!e->dead_urefs && !e->pset && port_alive(e->port, e->port_gen) &&
+      fixed_kobj(g->ports[e->port])) {
+    if (name == kTaskName) return 20;  // KERN_INVALID_CAPABILITY
+    if (name == kHostName || name == kHostPrivName || name == kClockName) {
+      if (e->send_urefs > 1) e->send_urefs = 1;
+      return 0;
+    }
+  }
+  uint32_t idx = index_of(name);
+  uint32_t ep = e->port;
+  uint32_t ep_gen = e->port_gen;
+  bool was_pset = e->pset;
+  bool was_recv = e->recv;
+  bool was_dead = e->dead_urefs != 0;
+  uint32_t send_urefs = e->send_urefs;
+  uint32_t sonce = e->sonce;
+  NotifyRef dn = e->dn_notify;
+  detach_dn_notify(task, idx, *e);
+  clear_rev(task, ep, idx);
+  *e = {};
+  if (was_pset) {
+    if (port_alive(ep, ep_gen)) destroy_set(ep);
+  } else if (!was_dead && port_alive(ep, ep_gen)) {
+    NotifyRef deferred_ns{};
+    uint32_t deferred_mscount = 0;
+    if (was_recv && send_urefs) {
+      Port& p = g->ports[ep];
+      // Match XNU ipc_right_destroy: emit NO_SENDERS after kill_port hands off any
+      // rescued receive right via PORT_DESTROYED, not before.
+      if (p.ns_notify && static_cast<int64_t>(p.srights) <= static_cast<int64_t>(send_urefs)) {
+        deferred_ns = p.ns_notify;
+        deferred_mscount = p.mscount;
+        p.ns_notify = {};
+      }
+    }
+    for (uint32_t k = 0; k < send_urefs && port_alive(ep, ep_gen); ++k) drop_send(ep);
+    if (was_recv && port_alive(ep, ep_gen)) kill_port(ep);
+    if (deferred_ns) notify(deferred_ns, 70 /*MACH_NOTIFY_NO_SENDERS*/, deferred_mscount);
+    for (uint32_t k = 0; k < sonce && port_alive(ep, ep_gen); ++k) notify_send_once(ep);
+  }
+  if (dn) notify(dn, 65 /*MACH_NOTIFY_PORT_DELETED*/, name);
   return 0;
 }
 

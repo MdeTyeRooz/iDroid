@@ -280,6 +280,46 @@ void test_placement_scan() {
         "a tid that left and came back is placed again");
 }
 
+void test_late_frame_workers() {
+  using namespace std::chrono;
+  Fake fake;
+  g = &fake;
+  fake.now += seconds(1);
+  fake.policies = sm8735();
+  fake.allowed = {0, 1, 2, 3, 4, 5, 6, 7};
+  fake.threads = {{101, "m2v-submit"}};
+  GpuPerf perf(seam_say, test_seams());
+  perf.apply_placement();
+  fake.threads.push_back({102, "rvg-ring0-1"});
+  fake.threads.push_back({103, "rvg-lane-0x1000"});
+  fake.threads.push_back({104, "rvg-compile-1"});
+
+  for (int i = 0; i < 10; ++i) {
+    fake.now += milliseconds(100);
+    check(!perf.refresh_due(), "idle pictures leave placement asleep");
+  }
+  fake.now += milliseconds(16);
+  check(perf.refresh_due(), "moving pictures request a scan without another QueueCreate");
+  check(fake.scans == 1, "the present thread does not scan");
+  perf.apply_placement();
+  check(fake.scans == 2 && fake.nices.size() == 3 && fake.pins.size() == 3 &&
+            fake.nices[1] == std::make_pair(102, -8) && fake.nices[2] == std::make_pair(103, -8),
+        "late ring and lane workers get render priority, the compiler keeps its own");
+
+  fake.threads[1] = {105, "rvg-ring0-0"};
+  int requests = 0;
+  for (int i = 0; i < 60; ++i) {
+    fake.now += milliseconds(8);
+    if (perf.refresh_due()) ++requests;
+  }
+  check(requests == 0, "a burst of draws coalesces into one request");
+  fake.now += milliseconds(20);
+  check(perf.refresh_due(), "a sustained animation checks again after half a second");
+  perf.apply_placement();
+  check(fake.nices.size() == 4 && fake.nices.back().first == 105,
+        "the replacement worker is placed once");
+}
+
 void test_refusal_log() {
   Fake fake;
   g = &fake;
@@ -489,6 +529,7 @@ int main() {
   test_log_once();
   test_boost_tid();
   test_placement_scan();
+  test_late_frame_workers();
   test_refusal_log();
   test_refusal_budgets();
   test_scan_without_init();

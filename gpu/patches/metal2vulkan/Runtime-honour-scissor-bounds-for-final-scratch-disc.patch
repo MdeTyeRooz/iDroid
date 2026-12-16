@@ -1,0 +1,216 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TangYuanqing <22631775+TangYuanqing@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 07:14:28 +0000
+Subject: [PATCH] Runtime: honour scissor bounds for final scratch discards
+
+The regular pass must preserve clear and load semantics. Its optional
+discard variant can clip clears of temporary colour attachments to
+the decoder's existing hint when every retained colour loads. Select
+that area along with the final store mask, not at the initial begin.
+Keep full clears of retained targets and the previous area on interrupted
+or late-store paths; do not change the discard mask or resolve behaviour.
+
+Upstream-Status: Pending
+Signed-off-by: TangYuanqing <22631775+TangYuanqing@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/pass.rs       | 46 ++++++++-------
+ .../metal2vulkan-runtime/src/render_pass.rs   | 59 ++++++++++++++-----
+ 2 files changed, 71 insertions(+), 34 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index f89d53c..c50ebf8 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -484,9 +484,10 @@ pub struct RenderPassDescriptor {
+     pub sample_positions: Vec<crate::SamplePosition>,
+     /// No Metal counterpart: optional Vulkan `renderArea` hint (`[x, y, width, height]`) when the
+     /// caller knows every draw in the pass is clipped within this rectangle. Applied only when
+-    /// load/store semantics preserve pixels outside the rectangle (every color attachment loads,
+-    /// any depth/stencil attachment loads or has `StoreAction::DontCare`, no resolves, no YCbCr or
+-    /// stand-in copies). `None` renders the full pass reach.
++    /// load/store semantics preserve pixels outside the rectangle (every colour attachment loads
++    /// or is discarded memoryless scratch, any depth/stencil attachment loads or has
++    /// `StoreAction::DontCare`, no resolves, no YCbCr or stand-in copies). `None` renders the
++    /// full pass reach.
+     pub render_area_hint: Option<[u32; 4]>,
+     /// No Metal counterpart: optional Vulkan hint that at least one draw in this pass reads a
+     /// colour attachment in place (`[[color(n)]]`). On `adreno_two_subpasses`, lets an inline pass
+@@ -1164,6 +1165,26 @@ thread_local! {
+ }
+ 
+ impl Pass {
++    /// Clip an eligible scissor hint to the framebuffer. No intersection means
++    /// no usable Vulkan render area, so keep the original area.
++    pub(crate) fn clip_hint(&self, [x, y, w, h]: [u32; 4]) -> vk::Rect2D {
++        let x1 = x.saturating_add(w).min(self.reach[0]);
++        let y1 = y.saturating_add(h).min(self.reach[1]);
++        if x1 <= x || y1 <= y {
++            return self.render_area;
++        }
++        vk::Rect2D {
++            offset: vk::Offset2D {
++                x: x as i32,
++                y: y as i32,
++            },
++            extent: vk::Extent2D {
++                width: x1 - x,
++                height: y1 - y,
++            },
++        }
++    }
++
+     /// Every attachment's image once, colors first: the stencil attachment's only where there is
+     /// no depth attachment, whose image it otherwise is.
+     pub(crate) fn targets(&self) -> impl Iterator<Item = &Target> {
+@@ -1741,7 +1762,7 @@ impl Pass {
+                 height: pass.reach[1],
+             },
+         };
+-        if let Some([hx, hy, hw, hh]) = d.render_area_hint {
++        if let Some(hint) = d.render_area_hint {
+             let mut has_target = false;
+             let mut safe = !pass.resolving;
+             if safe {
+@@ -1781,22 +1802,7 @@ impl Pass {
+                 }
+             }
+             if safe && has_target {
+-                let x0 = hx.min(pass.reach[0]);
+-                let y0 = hy.min(pass.reach[1]);
+-                let x1 = hx.saturating_add(hw).min(pass.reach[0]);
+-                let y1 = hy.saturating_add(hh).min(pass.reach[1]);
+-                if x1 > x0 && y1 > y0 {
+-                    pass.render_area = vk::Rect2D {
+-                        offset: vk::Offset2D {
+-                            x: x0 as i32,
+-                            y: y0 as i32,
+-                        },
+-                        extent: vk::Extent2D {
+-                            width: x1 - x0,
+-                            height: y1 - y0,
+-                        },
+-                    };
+-                }
++                pass.render_area = pass.clip_hint(hint);
+             }
+         }
+         pass.positions = crate::positions::check(
+diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
+index 77f6959..ea9cadf 100644
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs
+@@ -750,7 +750,7 @@ pub(crate) struct BegunHeld {
+     begin: Arc<Object>,
+     resume: Arc<Object>,
+     /// An uninterrupted pass may omit the final stores of these memoryless colours.
+-    discard: Option<(Arc<Object>, u32)>,
++    discard: Option<(Arc<Object>, u32, vk::Rect2D)>,
+     framebuffer: Arc<Framebuffer>,
+ }
+ 
+@@ -786,7 +786,16 @@ impl Begun {
+             false => &held.begin,
+         };
+         // SAFETY: the caller records inline commands in this rendering.
+-        unsafe { self.begin_with(device, command, pass, object, vk::SubpassContents::INLINE) }
++        unsafe {
++            self.begin_with(
++                device,
++                command,
++                pass,
++                object,
++                pass.render_area,
++                vk::SubpassContents::INLINE,
++            )
++        }
+     }
+ 
+     /// Record only the drawing subpass. Its pipeline and framebuffer are compatible with
+@@ -812,9 +821,9 @@ impl Begun {
+         pass: &Pass,
+         final_store: bool,
+     ) -> u32 {
+-        let (object, mask) = match &self.held.discard {
+-            Some((object, mask)) if final_store => (object, *mask),
+-            _ => (&self.held.begin, 0),
++        let (object, mask, area) = match &self.held.discard {
++            Some((object, mask, area)) if final_store => (object, *mask, *area),
++            _ => (&self.held.begin, 0, pass.render_area),
+         };
+         // SAFETY: the caller records only the matching secondary in the drawing subpass.
+         unsafe {
+@@ -823,6 +832,7 @@ impl Begun {
+                 command,
+                 pass,
+                 object,
++                area,
+                 vk::SubpassContents::SECONDARY_COMMAND_BUFFERS,
+             )
+         };
+@@ -835,10 +845,11 @@ impl Begun {
+         command: vk::CommandBuffer,
+         pass: &Pass,
+         object: &Object,
++        area: vk::Rect2D,
+         contents: vk::SubpassContents,
+     ) {
+         let held = &self.held;
+-        let area = crate::pass::align_render_area(pass.render_area, object.granularity, pass.reach);
++        let area = crate::pass::align_render_area(area, object.granularity, pass.reach);
+         let info = vk::RenderPassBeginInfo::default()
+             .render_pass(object.pass)
+             .framebuffer(held.framebuffer.framebuffer)
+@@ -923,6 +934,26 @@ fn discardable(pass: &Pass, desc: &RenderPassDescriptor) -> u32 {
+     }
+ }
+ 
++/// Only the final, uninterrupted discard variant may ignore a scratch clear outside
++/// the scissors. The mask from `discardable` excludes copies, extra planes, depth/stencil
++/// and layered passes. Every surviving colour must load: never clip a visible clear.
++fn discard_area(pass: &Pass, desc: &RenderPassDescriptor, mask: u32) -> vk::Rect2D {
++    let Some(hint) = desc.render_area_hint else {
++        return pass.render_area;
++    };
++    if !pass.resolving
++        && pass.samples == vk::SampleCountFlags::TYPE_1
++        && pass.colors.iter().enumerate().all(|(i, t)| {
++            mask & (1 << i) != 0
++                || t.as_ref()
++                    .is_none_or(|t| t.load == vk::AttachmentLoadOp::LOAD)
++        })
++    {
++        return pass.clip_hint(hint);
++    }
++    pass.render_area
++}
++
+ /// The depth a depth target clears to.
+ fn depth_clear(t: &Target) -> f32 {
+     // SAFETY: a depth target's clear value is a depth and stencil one (`Pass::check`).
+@@ -1137,15 +1168,15 @@ fn begun_form(
+         true => Arc::clone(&begin),
+         false => kept.pass(core, &resumed)?,
+     };
+-    let mask = desc.map_or(0, |d| discardable(pass, d));
+-    let discard = if mask != 0 {
++    let discard = desc.and_then(|d| {
++        let mask = discardable(pass, d);
++        if mask == 0 {
++            return None;
++        }
+         // This variant is optional. The regular pass is still valid if it cannot be made.
+-        kept.pass(core, &shape.discarding(mask))
+-            .ok()
+-            .map(|object| (object, mask))
+-    } else {
+-        None
+-    };
++        let object = kept.pass(core, &shape.discarding(mask)).ok()?;
++        Some((object, mask, discard_area(pass, d, mask)))
++    });
+     drop(kept);
+     let fb_key = if laid.len() <= MAX_CACHED_FB_VIEWS {
+         let mut ids = [0u64; MAX_CACHED_FB_VIEWS];
+-- 
+2.39.5
+

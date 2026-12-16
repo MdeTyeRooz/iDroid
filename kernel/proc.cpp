@@ -67,6 +67,7 @@ pid_t fork_guest() {
   fileport::before_fork();
   trap::necp_before_fork();
   gpu::before_fork();
+  iosurface::before_fork();
   probes_before_fork();
   pid_t child = ::fork();
   const int saved_errno = errno;
@@ -75,6 +76,7 @@ pid_t fork_guest() {
     shm::reset_after_fork();
     path::fork_child();
   }
+  iosurface::after_fork(child == 0);
   gpu::after_fork(child == 0);
   trap::necp_after_fork();
   fileport::after_fork(child == 0);
@@ -430,8 +432,10 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
 
   ILOG(kLoad, "exec %s: fd0 %s", path_buf, fcntl(0, F_GETFD) >= 0 ? "open" : "closed");
   bsd_aio::reset();
-  iosurface::reset();
+  // Closing this process's GPU client before dropping its IOSurface refs helps gpu-host
+  // release its surface blocks before iosurface::reset() calls gpu::surface_gone().
   gpu::reset();
+  iosurface::reset();
   loader::reset_and_map_shared_cache(loader::shared_cache_dir());
   commpage::install();
   loader::Image exe;
@@ -522,6 +526,10 @@ void on_exit(int status) {
     }
     shm::wake_all(&g->events);
     torch::on_process_exit();
+    // Disconnecting from gpu-host before task_destroy() drops IOSurface refs helps
+    // gpu::surface_gone() avoid waiting for this dying process's own GPU connections.
+    const bool gpu_disconnected = gpu::reset_on_exit();
+    iosurface::begin_exit(gpu_disconnected);
     ipc::task_destroy(self().task, self().pid);
     {
       shm::Hold h(g->lock);
@@ -829,9 +837,11 @@ bool poll_children() {
       task = take_task(p);
     }
     if (task >= 0) ipc::task_destroy(task, kids[i].pid);
+    iosurface::reap_deferred(static_cast<int32_t>(kids[i].host));
     torch::release_process(static_cast<int32_t>(kids[i].host));
     shm::wake_all(&g->events);
   }
+  iosurface::reap_deferred(0);
   if (self().pid == 1) shed_under_pressure();
   return running;
 }
@@ -1307,7 +1317,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   threads::reset_after_fork();
   kevent::reset_after_fork();
   gpu::reset_after_fork();
-  iosurface::reset_after_fork();
+  iosurface::prepare_exec();
   iokit::reset_after_fork();
   trap::reset_sync_after_fork();
   note_exec();
@@ -1807,7 +1817,10 @@ void reap_auto_reaped_children() {
       }
     }
     if (reap_task >= 0) ipc::task_destroy(reap_task, out_pid);
-    if (WIFEXITED(st) || WIFSIGNALED(st)) torch::release_process(static_cast<int32_t>(r));
+    if (WIFEXITED(st) || WIFSIGNALED(st)) {
+      iosurface::reap_deferred(static_cast<int32_t>(r));
+      torch::release_process(static_cast<int32_t>(r));
+    }
   }
 }
 
@@ -1849,7 +1862,10 @@ trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
       }
     }
     if (reap_task >= 0) ipc::task_destroy(reap_task, out_pid);  // when the child could not (killed)
-    if (WIFEXITED(st) || WIFSIGNALED(st)) torch::release_process(static_cast<int32_t>(r));
+    if (WIFEXITED(st) || WIFSIGNALED(st)) {
+      iosurface::reap_deferred(static_cast<int32_t>(r));
+      torch::release_process(static_cast<int32_t>(r));
+    }
     if (autoreap && (WIFEXITED(st) || WIFSIGNALED(st))) continue;
     int dst = wait_status_to_darwin(st);
     if (a[1]) memcpy(reinterpret_cast<void*>(a[1]), &dst, 4);

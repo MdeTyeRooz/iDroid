@@ -50,7 +50,9 @@ Runtime-skip-per-triangle-fetch-splitting-on-ARM-pro.patch
 Runtime-skip-duplicate-pass-start-ALL_COMMANDS-barri.patch
 Runtime-cache-heap_image_requirements-per-TextureDes.patch
 Runtime-raster-order-blend-flag-only-on-input-readin.patch
-Runtime-defer-Mali-own_inputs-with-ATTACHMENT_OPTIMA.patch
-Runtime-use-8x8-compute-workgroups-for-image-only-ke.patch
 Runtime-fragment-scoped-PassHomeBarriers-with-full-s.patch
 Lower-threadgroup-global-addresses-on-phi-edges.patch
+Runtime-align-narrowed-renderArea-to-at-least-64x32.patch
+Runtime-honour-scissor-bounds-for-final-scratch-disc.patch
+Avoid-transient-allocations-for-in-place-colour-read.patch
+Wake-command-buffer-waiters-at-their-requested-miles.patch
