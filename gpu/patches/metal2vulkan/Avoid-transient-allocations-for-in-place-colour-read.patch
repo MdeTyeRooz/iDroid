@@ -12,7 +12,7 @@ Signed-off-by: basic049 <198170029+basic049@users.noreply.github.com>
  1 file changed, 20 insertions(+), 14 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index c1b1033..e1c0995 100644
+index c1b1033a9c31cc1543aea4a3e6c6db908c350790..e1c0995dad6174a3271c346ee18094dd57ea5400 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -564,13 +564,13 @@ struct InPlace {
@@ -102,6 +102,3 @@ index c1b1033..e1c0995 100644
                      true => IN_PLACE,
                      false => (pass.colors.get(color as usize))
                          .and_then(Option::as_ref)
--- 
-2.39.5
-

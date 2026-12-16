@@ -18,7 +18,7 @@ Signed-off-by: TangYuanqing <22631775+TangYuanqing@users.noreply.github.com>
  2 files changed, 71 insertions(+), 34 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
-index f89d53c..c50ebf8 100644
+index f89d53c5b965ac9abdab93ff099ce379bee99c74..c50ebf80d6b8fa1b0ef663dd9d624065fc354d24 100644
 --- a/crates/metal2vulkan-runtime/src/pass.rs
 +++ b/crates/metal2vulkan-runtime/src/pass.rs
 @@ -484,9 +484,10 @@ pub struct RenderPassDescriptor {
@@ -96,7 +96,7 @@ index f89d53c..c50ebf8 100644
          }
          pass.positions = crate::positions::check(
 diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
-index 77f6959..ea9cadf 100644
+index 77f6959e1ebd503afb785ebbd2ff16a5c4a4e7e0..ea9cadf4aa73082e8432956aefcc8a098aee4590 100644
 --- a/crates/metal2vulkan-runtime/src/render_pass.rs
 +++ b/crates/metal2vulkan-runtime/src/render_pass.rs
 @@ -750,7 +750,7 @@ pub(crate) struct BegunHeld {
@@ -211,6 +211,3 @@ index 77f6959..ea9cadf 100644
      drop(kept);
      let fb_key = if laid.len() <= MAX_CACHED_FB_VIEWS {
          let mut ids = [0u64; MAX_CACHED_FB_VIEWS];
--- 
-2.39.5
-

@@ -14,7 +14,7 @@ Signed-off-by: basic049 <198170029+basic049@users.noreply.github.com>
  1 file changed, 41 insertions(+), 29 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
-index 33577c8..ab5c2ca 100644
+index 33577c87655f2b33de7a8f5544e14cf1da1c990d..ab5c2ca84a86de7da1607d2b93cd20dac6c89614 100644
 --- a/crates/metal2vulkan-runtime/src/command.rs
 +++ b/crates/metal2vulkan-runtime/src/command.rs
 @@ -208,8 +208,10 @@ pub(crate) struct CbInner {
@@ -176,6 +176,3 @@ index 33577c8..ab5c2ca 100644
  }
  
  /// The writes `segments` recorded of textures over a Managed buffer's device copy in an image of
--- 
-2.39.5
-
