@@ -10,6 +10,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -623,6 +624,7 @@ bool use_host(const char* socket_path) {
 }
 
 bool present() { return g_present; }
+bool hosted() { return g_present && !g_host.empty(); }
 
 uint32_t surface_row_alignment() { return g_surface_rows; }
 
@@ -937,10 +939,12 @@ void event_signal(uint64_t name, uint64_t value) { display_call(gpulink::kEventS
 
 gpulink::SwapResult swap_surface(uint32_t surface, uint64_t since_ns, uint64_t period_ns,
                                  uint64_t wait_name, uint64_t wait_value, uint32_t timeout_ms,
-                                 uint64_t signal_name, uint64_t signal_value) {
+                                 uint64_t signal_name, uint64_t signal_value, uint32_t swap,
+                                 uint64_t not_before_ns) {
   uint64_t out = 0;
-  const int32_t result = display_call(gpulink::kSwap, {surface, since_ns, period_ns, wait_name,
-                                                       wait_value, timeout_ms, signal_name, signal_value}, &out);
+  const int32_t result = display_call(gpulink::kSwap, {surface, since_ns, period_ns, wait_name, wait_value,
+                                                       timeout_ms, signal_name, signal_value, swap, not_before_ns},
+                                      &out);
   if (result == kIOReturnUnsupported) return gpulink::SwapResult::Separate;
   // A lost reply may follow a completed present. Do not replay it.
   if (result != 0 || !out) {
@@ -951,11 +955,41 @@ gpulink::SwapResult swap_surface(uint32_t surface, uint64_t since_ns, uint64_t p
   return static_cast<gpulink::SwapResult>(out);
 }
 
-bool present_surface(uint32_t surface, bool* copied, uint64_t since_ns, uint64_t period_ns) {
+void frame_thread() {
+  if (g_host.empty()) return;
+  // A connection of its own: the display's is the swap thread's alone, and this is asked once
+  // a thread.
+  const int fd = dial();
+  if (fd < 0) return;
+  plain_call(fd, gpulink::kFrameThread, {static_cast<uint64_t>(syscall(SYS_gettid))});
+  ::close(fd);
+}
+
+bool present_surface(uint32_t surface, bool* copied, uint64_t since_ns, uint64_t period_ns, uint32_t swap,
+                     uint64_t not_before_ns) {
   uint64_t out = 0;
-  const bool shown = display_call(gpulink::kPresent, {surface, since_ns, period_ns}, &out) == 0;
+  const bool shown =
+      display_call(gpulink::kPresent, {surface, since_ns, period_ns, swap, not_before_ns}, &out) == 0;
   if (copied) *copied = shown && out == 1;
   return shown;
+}
+
+int shown(int* link, Shown* out, int max, uint32_t timeout_ms) {
+  if (g_host.empty()) return -1;
+  if (*link < 0) *link = dial();
+  if (*link < 0) return -1;
+  gpulink::Request rq{};
+  rq.magic = gpulink::kMagic;
+  rq.op = gpulink::kShown;
+  rq.in[rq.scalars_in++] = timeout_ms;
+  gpulink::Reply rp{};
+  std::vector<uint8_t> bytes;
+  if (!exchange(*link, rq, nullptr, rp, bytes)) return -1;
+  if (rp.result != 0) return -2;
+  int n = 0;
+  for (; n < max && static_cast<uint64_t>(n) < rp.out[0] && 3 * n + 3 < static_cast<int>(gpulink::kScalars); ++n)
+    out[n] = {static_cast<uint32_t>(rp.out[1 + 3 * n]), rp.out[2 + 3 * n], rp.out[3 + 3 * n]};
+  return n;
 }
 
 bool surface_ram(int* fd, uint64_t* size) {

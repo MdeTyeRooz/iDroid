@@ -6,6 +6,7 @@
 
 #include <cstdarg>
 #include <cstdio>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -44,6 +45,7 @@ struct Fake {
   std::vector<std::vector<int32_t>> made;           // each create attempt
   std::vector<std::vector<int32_t>> set_to;         // each setThreads'
   std::vector<std::string> log;
+  std::map<int32_t, std::string> guests;  // iOS's threads that stand, by id, with their names
 };
 
 Fake* g;
@@ -61,6 +63,12 @@ FrameHint::ThreadKind seam_thread_kind(int32_t tid) {
   for (int32_t worker : g->workers)
     if (worker == tid) return FrameHint::ThreadKind::kLibrary;
   return FrameHint::ThreadKind::kHost;
+}
+bool seam_guest_comm(int32_t tid, char (&comm)[64]) {
+  auto it = g->guests.find(tid);
+  if (it == g->guests.end()) return false;
+  snprintf(comm, sizeof comm, "%s\n", it->second.c_str());
+  return true;
 }
 void* seam_create(void*, const int32_t* tids, size_t size, int64_t) {
   ++g->creates;
@@ -98,6 +106,7 @@ FrameHint::Seams test_seams() {
   seams.now = seam_now;
   seams.self = seam_self;
   seams.thread_kind = seam_thread_kind;
+  seams.guest_comm = seam_guest_comm;
   seams.create = seam_create;
   seams.update_target = seam_update_target;
   seams.report = seam_report;
@@ -435,7 +444,78 @@ void test_timeout_samples() {
         "a second of only timeouts logs them without a swap-to-picture sample");
 }
 
+void test_guest_session() {
+  Fake fake;
+  g = &fake;
+  fake.threads = {101, 102};
+  fake.guests = {{500, "SpringBoard"}, {501, "backboardd"}};
+  FrameHint hint(seam_say, test_seams(), &fake);
+  hint.add_guest(500);
+  hint.add_guest(501);
+  hint.add_guest(777);  // no such thread
+  hint.report(5000000, 8000000);
+  check(fake.made.size() == 2 && fake.made[0] == std::vector<int32_t>({101, 102}) &&
+            fake.made[1] == std::vector<int32_t>({500, 501}),
+        "iOS's threads get a session of their own beside the host's");
+  check(fake.reports == std::vector<int64_t>({5000000, 5000000}), "each frame is reported to both sessions");
+  check(fake.targets == std::vector<int64_t>({6000000, 6000000}), "both sessions take the frame's target");
+
+  fake.guests.erase(500);
+  fake.now += 1000000000;
+  hint.report(5000000, 8000000);
+  check(fake.sets == 0, "a guest thread's end waits for the two-second scan");
+  fake.now += 1000000000;
+  hint.report(5000000, 8000000);
+  check(fake.set_to.size() == 1 && fake.set_to[0] == std::vector<int32_t>({501}),
+        "a guest thread that ended leaves the session");
+
+  fake.guests[501] = "SpringBoard";  // the id is another thread's now
+  fake.guests[502] = "MobileSafari";
+  hint.add_guest(502);
+  fake.now += 10000000;
+  hint.report(5000000, 8000000);
+  check(fake.set_to.size() == 2 && fake.set_to[1] == std::vector<int32_t>({502}),
+        "a newly named thread joins at once, a renamed id leaves");
+
+  fake.guests.clear();
+  fake.now += 2000000000;
+  hint.report(5000000, 8000000);
+  check(fake.closes == 1, "with none of iOS's threads left, its session closes");
+}
+
+void test_guest_resume_and_refusal() {
+  Fake fake;
+  g = &fake;
+  fake.threads = {101};
+  fake.guests = {{500, "a"}, {501, "b"}, {502, "c"}, {503, "d"}};
+  fake.refuse_above = 1;
+  FrameHint hint(seam_say, test_seams(), &fake);
+  for (int32_t tid : {500, 501, 502, 503}) hint.add_guest(tid);
+  hint.report(5000000, 8000000);
+  check(fake.made.size() == 4 && fake.made[3] == std::vector<int32_t>({503}),
+        "a refused guest session is tried with the latest named half, down to one");
+  fake.now += 300000000;
+  hint.report(5000000, 8000000);
+  check(fake.workload_increases.size() == 2, "idle resume notifies both sessions");
+}
+
 }  // namespace
+
+// A HAL with no sessions is asked for none over iOS's threads either.
+void test_no_hal_no_guest_session() {
+  Fake fake;
+  g = &fake;
+  fake.rate = -1;
+  fake.refuse_above = 0;
+  fake.threads = {101};
+  fake.guests = {{500, "SpringBoard"}};
+  FrameHint hint(seam_say, test_seams(), &fake);
+  hint.add_guest(500);
+  second(hint);
+  second(hint);
+  check(fake.asked == std::vector<size_t>({1}) && logged("iOS's") == 0,
+        "without a HAL, no session of iOS's threads is asked for");
+}
 
 int main() {
   test_frame_policy();
@@ -453,6 +533,9 @@ int main() {
   test_workload_increase_on_idle_resume();
   test_vgpu_threads_above_host_and_workers();
   test_decoder_name();
+  test_guest_session();
+  test_guest_resume_and_refusal();
+  test_no_hal_no_guest_session();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
     return 1;

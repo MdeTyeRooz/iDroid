@@ -2105,6 +2105,11 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
 
     @Override
     public boolean onTouchEvent(MotionEvent e) {
+        // Each sample of a touch as the screen reports it, not gathered into Android's frames:
+        // a frame's batch is handed over as the frame begins, so every move waited for the next
+        // frame before iOS could have it, up to a whole refresh, and iOS's own beat found the
+        // newest sample that much older.
+        if (e.getActionMasked() == MotionEvent.ACTION_DOWN) requestUnbufferedDispatch(e);
         if (mac && handleMouseEvent(e, getWidth(), getHeight(), false)) return true;
         noteEdge(e);  // before the pose: the edge is this screen's, not the turned panel's
         android.graphics.Matrix back = null;

@@ -825,6 +825,7 @@ int main() {
       memcpy(buf + 8, &dest, 4);
       memcpy(buf + 12, &local, 4);
       memcpy(buf + 20, &msgid, 4);
+      memset(buf + 24, static_cast<int>(body_bytes), body_bytes);
       trap::Ctx ctx{};
       ipc::MsgArgs a{};
       a.options = 1;  // MACH_SEND_MSG
@@ -860,6 +861,24 @@ int main() {
       }
       return r;
     };
+
+    // Mix inline and separately allocated bodies in a queue. Neither may refer back
+    // to the sender's buffer, or get freed twice on normal receive or port death.
+    {
+      uint32_t p = ipc::port_allocate(1);
+      for (uint32_t len : {12u, 24u, 28u})
+        check(send_msg(p, 20, len, 0, 0, len) == 0, "queue patterned body");
+      for (uint32_t len : {12u, 24u, 28u}) {
+        uint8_t raw[128], expected[28];
+        memset(expected, static_cast<int>(len), len);
+        uint32_t size = 0;
+        check(ipc::receive_into(p, 2, reinterpret_cast<uint64_t>(raw), sizeof raw, &size) == 0 &&
+                  size == 24 + len && !memcmp(raw + 24, expected, len),
+              "queued body survives sender buffer reuse");
+      }
+      check(send_msg(p, 20, 1, 0, 0, 24) == 0 && send_msg(p, 20, 2, 0, 0, 28) == 0 &&
+                ipc::port_destruct(p, 0, 0) == 0, "release unread bodies on port death");
+    }
 
     // 1. COPY_SEND, MAKE_SEND, and MOVE_SEND all release their destination send right on receive,
     //    so mps_srights returns to 0 and NO_SENDERS armed afterwards fires immediately.
@@ -1097,7 +1116,10 @@ int main() {
           if (ipc::peek(t, &sz) && sz > 0) { fired = true; break; }
           usleep(2000);
         }
-        check(fired && recv_nonblock(t, 128) == 0, "receive mk_timer expiry");
+        uint8_t raw[128], zero[24] = {};
+        uint32_t size = 0;
+        check(fired && ipc::receive_into(t, 2, reinterpret_cast<uint64_t>(raw), sizeof raw, &size) == 0 &&
+                  size == 48 && !memcmp(raw + 24, zero, sizeof zero), "receive zero-filled mk_timer expiry");
       }
       check(recv_status(t, st) && st[6] == 1 && recv_nonblock(np, 128) == ipc::MACH_RCV_TIMED_OUT,
             "mk_timer expiries do not decrement p.srights");
