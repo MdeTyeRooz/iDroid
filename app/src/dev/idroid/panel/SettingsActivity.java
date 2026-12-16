@@ -363,6 +363,14 @@ public final class SettingsActivity extends Activity {
         }
         if (current == Device.PHONE && android.os.Build.VERSION.SDK_INT >= 30) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
+            boolean lockGestures = prefs.getBoolean(MainActivity.GESTURE_LOCK, true);
+            ui.switchRow(g, getString(R.string.settings_gesture_lock),
+                    getString(lockGestures ? R.string.settings_gesture_lock_on : R.string.settings_gesture_lock_off),
+                    lockGestures,
+                    (button, checked) -> {
+                        prefs.edit().putBoolean(MainActivity.GESTURE_LOCK, checked).apply();
+                        button.post(this::render);
+                    });
             boolean on = prefs.getBoolean(MainActivity.NAV_BAR, false);
             ui.switchRow(g, getString(R.string.settings_nav_bar),
                     getString(on ? R.string.settings_nav_bar_on : R.string.settings_nav_bar_off), on,

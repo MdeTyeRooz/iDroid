@@ -38,7 +38,9 @@ import android.widget.FrameLayout;
 
 import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -131,6 +133,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     /** Android caps system back-gesture exclusion to 200 dp vertically per edge. */
     private static final float GESTURE_EXCLUSION_HEIGHT_DP = 200f;
     private static final float GESTURE_EXCLUSION_WIDTH_DP = 48f;
+    private static final float GESTURE_EXCLUSION_TOP_BOTTOM_DP = 48f;
     private static final long SPLASH_AFTER_MS = 300, SPLASH_FADE_MS = 500;
     /** How wide the robot is, of the panel. */
     private static final float SPLASH_WIDTH = 0.22f;
@@ -221,6 +224,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private int exclusionWidth, exclusionHeight;  // main thread: last bounds sent to gesture exclusion
     private float exclusionDensity;
     private boolean exclusionActive;   // main thread: whether non-empty exclusion rects are applied
+    private boolean exclusionGestureLock;  // main thread: whether top/bottom strips were included
     private final AtomicBoolean controlsRefreshQueued = new AtomicBoolean();
     private final Runnable controlsRefresh = () -> {
         controlsRefreshQueued.set(false);
@@ -526,20 +530,25 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
     }
 
+    void refreshGestureExclusion() {
+        if (Build.VERSION.SDK_INT >= 29) updateGestureExclusion(getWidth(), getHeight());
+    }
+
     /**
      * Excludes the middle 200 dp of the left edge (Android's per-edge cap) from system Back
      * gestures while iOS is showing, and clears exclusions while iOS is unavailable so Android
      * Back still exits the task during boot, sleep, or disconnect. The right edge is left to
-     * Android along its whole length: a back from it is iOS's Home (MainActivity), which a strip
-     * of the edge where it did nothing would make hard to find. That costs the few swipes iOS
-     * apps take from the right edge (Safari's forward): they reached iOS in that strip alone
-     * before, and reach it nowhere on the edge now.
+     * Android along its whole length so Back gestures remain available (for iOS Home, or for
+     * double-Back exit when Android system gesture lock is enabled). When gesture lock is on,
+     * centered top and bottom strips inset from the left/right edges are also excluded so they
+     * never consume the left-edge Back budget or block right-edge Back gestures.
      */
     @android.annotation.TargetApi(29)
     private void updateGestureExclusion(int width, int height) {
         if (!showsIos()) {
             if (exclusionActive || exclusionWidth != 0) {
                 exclusionActive = false;
+                exclusionGestureLock = false;
                 exclusionWidth = exclusionHeight = 0;
                 setSystemGestureExclusionRects(Collections.emptyList());
             }
@@ -547,18 +556,31 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         if (width <= 0 || height <= 0) return;
         float density = getResources().getDisplayMetrics().density;
+        boolean lockGestures = MainActivity.isGestureLockEnabled(getContext());
         if (exclusionActive && width == exclusionWidth && height == exclusionHeight
-                && density == exclusionDensity) return;
+                && density == exclusionDensity && lockGestures == exclusionGestureLock) return;
         int exclW = Math.min(width / 2, (int) Math.ceil(GESTURE_EXCLUSION_WIDTH_DP * density));
         int exclH = Math.min(height, (int) (GESTURE_EXCLUSION_HEIGHT_DP * density));
         if (exclW <= 0 || exclH <= 0) return;
         exclusionActive = true;
+        exclusionGestureLock = lockGestures;
         exclusionWidth = width;
         exclusionHeight = height;
         exclusionDensity = density;
         int exclTop = (height - exclH) / 2;
-        setSystemGestureExclusionRects(Collections.singletonList(
-                new Rect(0, exclTop, exclW, exclTop + exclH)));
+        Rect leftEdge = new Rect(0, exclTop, exclW, exclTop + exclH);
+        if (lockGestures && width > 2 * exclW) {
+            int barH = Math.min(height / 4, (int) Math.ceil(GESTURE_EXCLUSION_TOP_BOTTOM_DP * density));
+            if (barH > 0) {
+                List<Rect> rects = new ArrayList<>(3);
+                rects.add(leftEdge);
+                rects.add(new Rect(exclW, 0, width - exclW, barH));
+                rects.add(new Rect(exclW, height - barH, width - exclW, height));
+                setSystemGestureExclusionRects(rects);
+                return;
+            }
+        }
+        setSystemGestureExclusionRects(Collections.singletonList(leftEdge));
     }
 
     @Override

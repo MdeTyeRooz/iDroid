@@ -215,6 +215,10 @@
     <string name="settings_status_room">Room for Android\'s status bar swipe</string>
     <string name="settings_status_room_on">A strip at the top is left to Android, so swipes and taps at iOS\'s top edge are less likely to be taken by Android</string>
     <string name="settings_status_room_off">The picture reaches the top edge; Android\'s status bar swipe can take swipes and taps there</string>
+    <string name="settings_gesture_lock">Lock Android system gestures</string>
+    <string name="settings_gesture_lock_on">Locks bottom Home and top Quick Panel swipes (pins the app when Android Pin app is enabled); swipe Back twice within 1 second to go to Android Home</string>
+    <string name="settings_gesture_lock_off">Standard Android gestures; Back goes to iOS Home</string>
+    <string name="gesture_lock_back_again">Swipe Back again within 1 second to go to Android Home</string>
     <string name="location_access">Android location permission</string>
     <string name="location_allowed">Allowed. Each app also needs permission in the guest.</string>
     <string name="location_denied">Off. To use your location in Maps, open Permissions → Location and allow access while using iDroid.</string>

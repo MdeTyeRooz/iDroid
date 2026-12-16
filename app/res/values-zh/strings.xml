@@ -213,6 +213,10 @@
     <string name="settings_status_room">为安卓状态栏下拉留出空间</string>
     <string name="settings_status_room_on">顶部留出一条给安卓，从 iOS 顶部边缘开始的滑动和点按更不容易被安卓抢走</string>
     <string name="settings_status_room_off">画面铺满到顶部边缘；安卓的状态栏下拉可能抢走那里的滑动和点按</string>
+    <string name="settings_gesture_lock">锁定安卓系统手势</string>
+    <string name="settings_gesture_lock_on">锁定底部返回桌面和顶部下拉快捷面板手势（启用系统“应用固定”时自动固定）；1 秒内连续两次返回手势可回到安卓桌面</string>
+    <string name="settings_gesture_lock_off">使用标准安卓手势；返回手势用于回到 iOS 主屏幕</string>
+    <string name="gesture_lock_back_again">1 秒内再次滑动返回以回到安卓主屏幕</string>
     <string name="location_access">Android 定位权限</string>
     <string name="location_allowed">已允许。还需在客体系统中为各应用授权。</string>
     <string name="location_denied">未允许。如需在地图中定位，请点按此处，进入“权限 → 位置信息”，允许仅在使用 iDroid 时访问。</string>

@@ -26,6 +26,12 @@ public final class MainActivity extends Activity {
     static final String ACTION_MAC_RESTARTED = "dev.idroid.panel.MAC_RESTARTED";
     /** Wait before re-hiding unexpectedly visible bars so transient swipe peeks are not fought. */
     private static final long IMMERSIVE_REHIDE_DELAY_MS = 2000;
+    /** Follow-up re-hide check when gesture lock is enabled so transient bars close immediately. */
+    private static final long GESTURE_LOCK_REHIDE_MS = 120;
+    /** Maximum gap between two Back gestures to exit iDroid to Android's Home Screen. */
+    private static final long DOUBLE_BACK_EXIT_WINDOW_MS = 1000;
+    /** Fallback delay after stopLockTask() in case the immediate moveTaskToBack() is ignored. */
+    private static final long UNPIN_HOME_FALLBACK_MS = 180;
 
     private PanelLink link;
     private MicLink mic;
@@ -163,6 +169,23 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 30 && !shouldRehideSystemBarsApi30()) return;
         applyImmersiveMode();
     };
+    private final Runnable reapplyImmersiveFollowup = () -> {
+        if (!hasWindowFocus() || isFinishing() || isInMultiWindowMode()) return;
+        if (Build.VERSION.SDK_INT >= 30 && !shouldRehideSystemBarsApi30()) return;
+        applyImmersiveMode();
+    };
+    private final Runnable finishHomeExit = () -> {
+        if (!resumed || !hasWindowFocus() || isFinishing() || isDestroyed()) return;
+        if (!moveTaskToBack(true)) {
+            android.content.Intent home = new android.content.Intent(android.content.Intent.ACTION_MAIN);
+            home.addCategory(android.content.Intent.CATEGORY_HOME);
+            home.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+            try { startActivity(home); } catch (RuntimeException ignored) {}
+        }
+    };
+    private long lastBackGestureMs;
+    private android.widget.Toast backHintToast;
+    private boolean lockTaskRequestedThisSession;
 
     @Override
     protected void attachBaseContext(android.content.Context base) {
@@ -287,10 +310,97 @@ public final class MainActivity extends Activity {
 
     private boolean pendingQuickActions;
 
+    private void cancelBackHintToast() {
+        if (backHintToast != null) {
+            backHintToast.cancel();
+            backHintToast = null;
+        }
+    }
+
+    private void showBackHintToast() {
+        cancelBackHintToast();
+        backHintToast = android.widget.Toast.makeText(this, R.string.gesture_lock_back_again,
+                android.widget.Toast.LENGTH_SHORT);
+        backHintToast.show();
+    }
+
+    private boolean isInLockTaskMode() {
+        android.app.ActivityManager am = getSystemService(android.app.ActivityManager.class);
+        return am != null && am.getLockTaskModeState() != android.app.ActivityManager.LOCK_TASK_MODE_NONE;
+    }
+
+    private void stopGestureLockTask() {
+        if (!isInLockTaskMode()) return;
+        try { stopLockTask(); } catch (RuntimeException ignored) {}
+    }
+
+    private void syncGestureLockTask() {
+        if (isFinishing() || isDestroyed()) return;
+        if (!gestureLockEnabled()) {
+            lockTaskRequestedThisSession = false;
+            stopGestureLockTask();
+            return;
+        }
+        if (!resumed || !hasWindowFocus() || isInPictureInPictureMode() || isInMultiWindowMode()) return;
+        if (isInLockTaskMode()) {
+            lockTaskRequestedThisSession = true;
+            return;
+        }
+        if (lockTaskRequestedThisSession) return;
+        lockTaskRequestedThisSession = true;
+        try { startLockTask(); } catch (RuntimeException ignored) {}
+    }
+
+    /** Temporarily leaves lock-task pinning before opening Settings, Setup, PiP, or system sheets. */
+    void leaveLockTaskForNavigation() {
+        cancelBackHintToast();
+        lastBackGestureMs = 0;
+        View decor = getWindow().peekDecorView();
+        if (decor != null) decor.removeCallbacks(finishHomeExit);
+        lockTaskRequestedThisSession = true;
+        stopGestureLockTask();
+    }
+
+    private void exitToAndroidHome() {
+        cancelBackHintToast();
+        lastBackGestureMs = 0;
+        View decor = getWindow().peekDecorView();
+        if (decor != null) decor.removeCallbacks(finishHomeExit);
+        boolean wasLocked = isInLockTaskMode();
+        lockTaskRequestedThisSession = true;  // do not re-pin before onStop
+        if (wasLocked) {
+            try { stopLockTask(); } catch (RuntimeException ignored) {}
+        }
+        moveTaskToBack(true);
+        if (wasLocked && decor != null) {
+            // Give ActivityTaskManager a moment to exit lock-task mode if the immediate call was ignored.
+            decor.postDelayed(finishHomeExit, UNPIN_HOME_FALLBACK_MS);
+        }
+    }
+
+    /**
+     * When gesture lock is enabled, require two Android Back gestures within 1 second to leave
+     * iDroid for Android's Home Screen. Returns true when this Back event triggered the exit.
+     */
+    private boolean consumeDoubleBackToExit(boolean showHint) {
+        long now = android.os.SystemClock.uptimeMillis();
+        if (lastBackGestureMs != 0 && now - lastBackGestureMs <= DOUBLE_BACK_EXIT_WINDOW_MS) {
+            exitToAndroidHome();
+            return true;
+        }
+        lastBackGestureMs = now;
+        if (showHint) showBackHintToast();
+        return false;
+    }
+
     /** A completed back with no left-edge gesture closes macOS IME, takes iOS Home, or leaves the app. */
     private void backWithoutGesture() {
         if (macControls != null && macControls.isBarOpen()) {
             macControls.closeBar();
+            return;
+        }
+        if (gestureLockEnabled()) {
+            consumeDoubleBackToExit(true);
             return;
         }
         if (mac || !panel.showsIos()) {
@@ -310,6 +420,10 @@ public final class MainActivity extends Activity {
      * not known, so nothing is done rather than a Home that a swipe from the left did not ask for.
      */
     private void backUnseen() {
+        if (gestureLockEnabled()) {
+            consumeDoubleBackToExit(true);
+            return;
+        }
         if (mac || !panel.showsIos()) {
             backWithoutGesture();
             return;
@@ -383,6 +497,14 @@ public final class MainActivity extends Activity {
                     public void onBackInvoked() {
                         boolean wasFollowing = following, wasFromLeft = fromLeft;
                         following = fromLeft = false;
+                        if (gestureLockEnabled()) {
+                            if (consumeDoubleBackToExit(!wasFollowing)) {
+                                if (wasFollowing) panel.backEnd(false);
+                                return;
+                            }
+                            if (wasFollowing) panel.backEnd(true);
+                            return;
+                        }
                         if (wasFollowing) panel.backEnd(true);
                         // One from the left that iOS did not take is no Home either.
                         else if (!wasFromLeft || !panel.showsIos()) backWithoutGesture();
@@ -480,6 +602,20 @@ public final class MainActivity extends Activity {
 
     static final String NAV_BAR = "navigation-bar";
     static final String STATUS_ROOM = "status-bar-room";
+    static final String GESTURE_LOCK = "gesture-lock";
+
+    /**
+     * Whether Android's bottom Home and top Quick Panel swipes are locked (a phone's setting, on
+     * by default), leaving iDroid only when the user swipes Android Back twice within 1 second.
+     */
+    static boolean isGestureLockEnabled(android.content.Context c) {
+        return Build.VERSION.SDK_INT >= 30 && Device.current(c) == Device.PHONE
+                && c.getSharedPreferences("panel", MODE_PRIVATE).getBoolean(GESTURE_LOCK, true);
+    }
+
+    private boolean gestureLockEnabled() {
+        return !mac && !watch && isGestureLockEnabled(this);
+    }
 
     /**
      * Whether the picture leaves a strip at the top to Android (a phone's setting, off by default).
@@ -541,9 +677,18 @@ public final class MainActivity extends Activity {
                         || (!keepsNavigationBar() && insets.isVisible(WindowInsets.Type.navigationBars())))
                     && !insets.isVisible(WindowInsets.Type.ime())) {
                 v.removeCallbacks(reapplyImmersive);
-                v.postDelayed(reapplyImmersive, IMMERSIVE_REHIDE_DELAY_MS);
+                v.removeCallbacks(reapplyImmersiveFollowup);
+                if (gestureLockEnabled()) {
+                    // Immediately re-hide transient status/navigation bars so a follow-up swipe
+                    // does not pull down Android's Quick Panel or trigger system navigation.
+                    v.post(reapplyImmersive);
+                    v.postDelayed(reapplyImmersiveFollowup, GESTURE_LOCK_REHIDE_MS);
+                } else {
+                    v.postDelayed(reapplyImmersive, IMMERSIVE_REHIDE_DELAY_MS);
+                }
             } else {
                 v.removeCallbacks(reapplyImmersive);
+                v.removeCallbacks(reapplyImmersiveFollowup);
             }
             return v.onApplyWindowInsets(insets);
         });
@@ -688,6 +833,7 @@ public final class MainActivity extends Activity {
         if (quickActions != null) quickActions.setActive(resumed && !small);
         // The panel and audio stay connected until onStop. Release capture while minimized.
         if (small) {
+            leaveLockTaskForNavigation();
             if (bootHelp != null) bootHelp.hide();
             syncPerformanceOverlay(true);
             panel.cancelTouches();
@@ -755,9 +901,11 @@ public final class MainActivity extends Activity {
             macControls.updateHardwareKeyboard(getResources().getConfiguration());
         }
         if (panel != null && !isInPictureInPictureMode()) openCameraLink();
+        if (panel != null) panel.refreshGestureExclusion();
         updatePip();
         applyPanelBrightness();
         applyImmersiveMode();
+        syncGestureLockTask();
         syncPerformanceOverlay(isInPictureInPictureMode());
     }
 
@@ -765,10 +913,16 @@ public final class MainActivity extends Activity {
     protected void onPause() {
         resumed = false;
         returnKey.cancel();
+        cancelBackHintToast();
+        lastBackGestureMs = 0;
         if (bootHelp != null) bootHelp.hide();
         if (performance != null) performance.stop();
         View decor = getWindow().peekDecorView();
-        if (decor != null) decor.removeCallbacks(reapplyImmersive);
+        if (decor != null) {
+            decor.removeCallbacks(reapplyImmersive);
+            decor.removeCallbacks(reapplyImmersiveFollowup);
+            decor.removeCallbacks(finishHomeExit);
+        }
         if (mic != null) mic.focus(false);
         pendingQuickActions = false;
         if (quickActions != null) quickActions.setActive(false);
@@ -820,10 +974,14 @@ public final class MainActivity extends Activity {
                 quickActions.show();
             }
             applyImmersiveMode();
+            syncGestureLockTask();
         } else {
             returnKey.cancel();
             if (macControls != null) scheduleKeyRelease();
-            if (decor != null) decor.removeCallbacks(reapplyImmersive);
+            if (decor != null) {
+                decor.removeCallbacks(reapplyImmersive);
+                decor.removeCallbacks(reapplyImmersiveFollowup);
+            }
         }
     }
 
@@ -876,6 +1034,7 @@ public final class MainActivity extends Activity {
                 // can be chosen: a system installed by a version that drew on the CPU unasked.
                 if (Kernel.gpuRequired()) runOnUiThread(() -> {
                     if (isFinishing() || isDestroyed()) return;
+                    leaveLockTaskForNavigation();
                     startActivity(new android.content.Intent(app, SetupActivity.class).putExtra(SetupActivity.GPU_STEP, true)
                             .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
                                     | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK));
@@ -1085,9 +1244,17 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onStop() {
+        lockTaskRequestedThisSession = false;
+        cancelBackHintToast();
+        lastBackGestureMs = 0;
         if (mic != null) { mic.focus(false); mic = null; }
         View decor = getWindow().peekDecorView();
-        if (decor != null) decor.removeCallbacks(releaseKeysIfUnfocused);
+        if (decor != null) {
+            decor.removeCallbacks(releaseKeysIfUnfocused);
+            decor.removeCallbacks(reapplyImmersive);
+            decor.removeCallbacks(reapplyImmersiveFollowup);
+            decor.removeCallbacks(finishHomeExit);
+        }
         if (macControls != null) macControls.releaseAllKeys();
         if (motionLink != null) { motionLink.release(); motionLink = null; }
         LocationLink.stop(this);

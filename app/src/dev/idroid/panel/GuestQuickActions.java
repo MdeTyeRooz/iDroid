@@ -117,6 +117,7 @@ final class GuestQuickActions {
     }
 
     private void mediaOutput() {
+        if (activity instanceof MainActivity) ((MainActivity) activity).leaveLockTaskForNavigation();
         try {
             if (android.media.MediaRouter2.getInstance(activity).showSystemOutputSwitcher()) return;
         } catch (SecurityException denied) {
@@ -178,8 +179,10 @@ final class GuestQuickActions {
         if (Build.VERSION.SDK_INT >= 34)
             button(row(box), R.drawable.nav_output, R.string.nav_output, this::mediaOutput);
         LinearLayout bottom = row(box);
-        button(bottom, R.drawable.nav_switch, R.string.nav_switch,
-                () -> activity.startActivity(new Intent(activity, SettingsActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)));
+        button(bottom, R.drawable.nav_switch, R.string.nav_switch, () -> {
+            if (activity instanceof MainActivity) ((MainActivity) activity).leaveLockTaskForNavigation();
+            activity.startActivity(new Intent(activity, SettingsActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        });
         bottom.addView(new HoldPower(), cell());
         android.widget.ScrollView scroll = new android.widget.ScrollView(activity);
         scroll.addView(box);
