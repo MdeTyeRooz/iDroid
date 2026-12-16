@@ -18,6 +18,9 @@ import java.io.IOException;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.util.Arrays;
 
 /** The default network's IPv4 prefixes and next hop, which an app cannot read from Linux's
  * routing tables. Keep one subscription across panel reconnections and activity recreation. */
@@ -108,13 +111,24 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     private void writeDns(LinkProperties properties) {
         File dns = new File(file.getParentFile(), "network-dns");
         File tmp = new File(file.getParentFile(), "network-dns.tmp");
+        StringBuilder servers = new StringBuilder();
+        if (properties != null && !privateDnsActive(properties))
+            for (InetAddress a : properties.getDnsServers()) {
+                String host = a.getHostAddress();
+                if (host != null) servers.append(host).append('\n');
+            }
+        byte[] next = servers.toString().getBytes(StandardCharsets.UTF_8);
+        // A duplicate callback must not lose a valid publication to a failed
+        // staging write. Compare the file itself: absence is not an empty policy.
+        try {
+            if (Files.isRegularFile(dns.toPath(), LinkOption.NOFOLLOW_LINKS) && dns.length() == next.length
+                    && Arrays.equals(next, Files.readAllBytes(dns.toPath()))) return;
+        } catch (IOException ignored) {
+            // An unreadable publication still needs replacing.
+        }
         try {
             try (DataOutputStream out = new DataOutputStream(new FileOutputStream(tmp))) {
-                if (properties != null && !privateDnsActive(properties))
-                    for (InetAddress a : properties.getDnsServers()) {
-                        String host = a.getHostAddress();
-                        if (host != null) out.write((host + "\n").getBytes(StandardCharsets.UTF_8));
-                    }
+                out.write(next);
             }
             if (!tmp.renameTo(dns)) throw new IOException("Cannot publish DNS servers");
         } catch (IOException e) {

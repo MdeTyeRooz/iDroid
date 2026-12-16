@@ -86,6 +86,7 @@ struct Knote {
   uint32_t p_execs, p_forks;  // EVFILT_PROC: the target's counters when last seen
   uint32_t p_pending;         // EVFILT_PROC: NOTE_* bits not yet delivered
   int32_t p_status;           // its exit status
+  uint32_t sig_total;           // EVFILT_SIGNAL: its last delivered count of posted signals
   bool busy;                  // being produced (g_lock may be dropped meanwhile)
   bool dying;                 // being dropped (g_lock may be dropped meanwhile)
   bool defer_delete;          // a delete was answered EINPROGRESS (the owner acknowledges)
@@ -765,6 +766,13 @@ void* timer_main(void*) {
 constexpr uint32_t NOTE_EXIT = 0x80000000u, NOTE_FORK = 0x40000000u, NOTE_EXEC = 0x20000000u,
                    NOTE_EXITSTATUS = 0x04000000u;
 
+// Whether this process still has an EVFILT_SIGNAL watch of itself (g_lock held).
+bool signal_watch_left() {
+  for (int i = 0; i < g_knote_end; ++i)
+    if (g_knotes[i].used && g_knotes[i].kev.filter == EVFILT_SIGNAL) return true;
+  return false;
+}
+
 // Updates EVFILT_PROC knote i from its target's state; activates it if a note it asked for
 // happened. Called with g_lock held.
 void proc_check(int i) {
@@ -784,6 +792,15 @@ void proc_check(int i) {
   notes &= (k.kev.fflags | NOTE_EXIT);  // exit is always reported
   if (!notes) return;
   k.p_pending |= notes;
+  activate(i);
+}
+
+// Picks up signals posted to this process since the note's last delivery and activates the
+// note. Called with g_lock held (the process table lock is separate, so both are taken).
+void sig_check(int i) {
+  Knote& k = g_knotes[i];
+  uint32_t total = proc::signal_posts(proc::self_pid(), static_cast<int32_t>(k.kev.ident));
+  if (total == k.sig_total) return;
   activate(i);
 }
 
@@ -811,7 +828,10 @@ void* proc_main(void*) {
     {
       KevHold h;
       for (int i = 0; i < g_knote_end; ++i)
-        if (g_knotes[i].used && g_knotes[i].kev.filter == EVFILT_PROC) proc_check(i);
+        if (g_knotes[i].used) {
+          if (g_knotes[i].kev.filter == EVFILT_PROC) proc_check(i);
+          else if (g_knotes[i].kev.filter == EVFILT_SIGNAL) sig_check(i);
+        }
     }
     shm::wait(w, seq, children ? 1000000000ll : -1);
   }
@@ -917,6 +937,8 @@ void drop(int i) {
     update_epoll(static_cast<int>(k.kev.ident));
   }
   detach_knote(i);
+  // A posted signal wakes this process's watcher only while it has a signal watch.
+  if (k.kev.filter == EVFILT_SIGNAL && !signal_watch_left()) proc::set_signal_watched(false);
 }
 
 // Flight recorder: the last events delivered and changes applied in this process.
@@ -1023,6 +1045,18 @@ int apply(int kq, const Kev& c) {
         mark_tracked_fd(static_cast<int>(c.ident));
         if (fcntl(static_cast<int>(c.ident), F_GETFD) < 0) { detach_knote(i); return d::EBADF_; }
         if (is_sock_connecting(static_cast<int>(c.ident))) epoll_arm(i);
+        break;
+      case EVFILT_SIGNAL:
+        // XNU (filt_sigattach): the ident is the signal number, EV_CLEAR is set by the kernel
+        // and the registration's data is ignored. The count lives in the shared process entry
+        // (proc::post_signal), so a signal that is masked, ignored or handled still fires it.
+        k.kev.flags |= EV_CLEAR;
+        k.kev.data = 0;
+        // A watch starts from the posts that already happened, so it does not replay them. The
+        // count and the watch are taken under one lock, so a child's exit cannot slip between
+        // the two steps with its SIGCHLD dropped.
+        k.sig_total = proc::watch_signal(static_cast<int32_t>(c.ident));
+        watch_processes();  // this process's watcher consumes the counts under g_lock
         break;
       case EVFILT_USER:
         if (c.fflags & NOTE_TRIGGER) activate(i);
@@ -1255,6 +1289,17 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
         g_lock.lock();
         k.active = true;
       }
+      break;
+    }
+    case EVFILT_SIGNAL: {
+      // XNU: the number of signals posted since the last delivery, then reset (EV_CLEAR). Read
+      // here, not only from the note's pending count, so a signal posted meanwhile is not lost.
+      uint32_t total = proc::signal_posts(proc::self_pid(), static_cast<int32_t>(k.kev.ident));
+      uint32_t pending = total - k.sig_total;
+      k.sig_total = total;
+      k.active = false;
+      if (!pending) return false;
+      out->data = pending;
       break;
     }
     case EVFILT_PROC: {
@@ -2290,6 +2335,10 @@ static void dump_state() {
     }
   }
 }
+
+
+
+
 
 void dump_recent() {
   dump_state();

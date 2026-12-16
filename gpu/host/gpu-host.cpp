@@ -221,6 +221,26 @@ bool g_trace_draws = false;  // --trace-draws: --trace, with each render pass's 
 bool g_batch = true;  // --no-batch: the bundle's messages one a call, as before SubmitBatch
 bool g_frame_hint = true;  // --no-frame-hint: no performance hint session (frame_hint.hpp)
 
+std::string format_log(const char* fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  char line[512];
+  va_list again;
+  va_copy(again, ap);
+  const int n = vsnprintf(line, sizeof line, fmt, ap);
+  va_end(ap);
+  std::string out;
+  if (n >= static_cast<int>(sizeof line)) {
+    out.resize(static_cast<size_t>(n) + 1);
+    vsnprintf(&out[0], out.size(), fmt, again);
+    out.pop_back();
+  } else if (n > 0) {
+    out.assign(line, static_cast<size_t>(n));
+  }
+  va_end(again);
+  return out;
+}
+
 void say(const char* fmt, ...) {
   va_list ap;
   va_start(ap, fmt);
@@ -1048,6 +1068,7 @@ class Host {
       }
       take_display_ring();
       bool completed = false;
+      std::vector<std::string> deferred_logs;
       {
         std::lock_guard<std::mutex> hold(lock_);
         for (auto& [id, c] : clients_) {
@@ -1057,7 +1078,7 @@ class Host {
             uint64_t producer = load64(complete + kProducer);
             if (g_verbose) note_posted(*c, q);
             if (producer == q.last_producer) continue;
-            completed |= note_completed(*c, q, complete, producer);
+            completed |= note_completed(*c, q, complete, producer, &deferred_logs);
             q.last_producer = producer;
             if (producer != load64(complete + kConsumer)) {
               c->wakes++;
@@ -1068,6 +1089,7 @@ class Host {
         }
       }
       if (completed) queues_changed_.notify_all();
+      for (const std::string& line : deferred_logs) say("%s", line.c_str());
     }
   }
 
@@ -1664,9 +1686,13 @@ class Host {
         g_verbose
             ? std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count()
             : 0;
-    std::lock_guard<std::mutex> hold(lock_);
-    if (--c.calls == 0 && c.closed) c.wakes_changed.notify_all();
-    if (g_verbose) note_call(c, rq.op, rq.selector, took);
+    std::string call_log;
+    {
+      std::lock_guard<std::mutex> hold(lock_);
+      if (--c.calls == 0 && c.closed) c.wakes_changed.notify_all();
+      if (g_verbose) call_log = note_call(c, rq.op, rq.selector, took);
+    }
+    if (!call_log.empty()) say("%s", call_log.c_str());
     return r;
   }
 
@@ -1674,13 +1700,13 @@ class Host {
   // how long they took here in all (lock_ held). The wait for completions is listed apart and is
   // in neither sum: it is the process's completion thread asleep until its next completion, which
   // fills every second, with the screen still or at its full rate.
-  void note_call(Client& c, uint32_t op, uint32_t selector, uint64_t micros) {
+  std::string note_call(Client& c, uint32_t op, uint32_t selector, uint64_t micros) {
     const auto now = std::chrono::steady_clock::now();
     if (c.calls_noted.empty()) c.calls_since = now;
     auto& one = c.calls_noted[(uint64_t{op} << 32) | selector];
     one.first++;
     one.second += micros;
-    if (now - c.calls_since < std::chrono::seconds(1)) return;
+    if (now - c.calls_since < std::chrono::seconds(1)) return {};
     constexpr uint64_t kAsleep = (uint64_t{gpulink::kMethod} << 32) | kRgfxAccelMethodWaitCompletions;
     std::string all, asleep;
     uint64_t count = 0, sum = 0;
@@ -1704,9 +1730,11 @@ class Host {
     }
     if (!all.empty() && !asleep.empty()) all += ";";
     all += asleep;
-    say("calls: %s: %llu in %.2f s, %.1f ms here;%s", c.name.c_str(), (unsigned long long)count,
+    std::string line = format_log(
+        "calls: %s: %llu in %.2f s, %.1f ms here;%s", c.name.c_str(), (unsigned long long)count,
         std::chrono::duration<double>(now - c.calls_since).count(), sum / 1e3, all.c_str());
     c.calls_noted.clear();
+    return line;
   }
 
   int32_t dispatch(Client& c, int fd, const PeerWatcher::Watch* peer, const gpulink::Request& rq,
@@ -2566,7 +2594,8 @@ class Host {
     kinds_[obj_id] = memoryless ? static_cast<char>(toupper(kind)) : kind;
   }
 
-  bool note_completed(Client& c, Queue& q, volatile uint8_t* complete, uint64_t producer) {
+  bool note_completed(Client& c, Queue& q, volatile uint8_t* complete, uint64_t producer,
+                      std::vector<std::string>* deferred_logs) {
     const uint64_t data = q.create.complete_data_size;
     if (!data || producer - q.last_producer > data) return false;  // (overrun: nothing to read whole)
     bool moved = false;
@@ -2577,9 +2606,10 @@ class Host {
       if (g_trace && words[1] >= sizeof(RgfxMsgHeader)) {
         RgfxMsgHeader h;
         memcpy(&h, const_cast<uint8_t*>(complete + RGFX_RING_HEADER_SIZE + at % data), sizeof h);
-        say("rec %s: seq %llu %s at %.2f", c.name.c_str(), (unsigned long long)h.seqno,
+        deferred_logs->push_back(format_log(
+            "rec %s: seq %llu %s at %.2f", c.name.c_str(), (unsigned long long)h.seqno,
             words[0] == RGFX_EVT_CB_COMPLETE ? "complete" : words[0] == RGFX_EVT_CB_SUBMITTED ? "submitted" :
-            words[0] == RGFX_EVT_CB_SCHEDULED ? "scheduled" : "other", trace_now_ms());
+            words[0] == RGFX_EVT_CB_SCHEDULED ? "scheduled" : "other", trace_now_ms()));
       }
       if (words[0] == RGFX_EVT_CB_COMPLETE && words[1] >= sizeof(RgfxMsgHeader)) {
         RgfxMsgHeader h;
@@ -2589,19 +2619,18 @@ class Host {
           moved = true;
         }
         RgfxCbComplete done;
-        if (words[1] >= sizeof done) {
-          memcpy(&done, const_cast<uint8_t*>(complete + RGFX_RING_HEADER_SIZE + at % data), sizeof done);
-          note_delivery(c, done.gpu_start_ns, done.gpu_end_ns);
-        }
         if (g_verbose && words[1] >= sizeof done) {
-          note_gpu_time(c, done.gpu_start_ns, done.gpu_end_ns);
+          memcpy(&done, const_cast<uint8_t*>(complete + RGFX_RING_HEADER_SIZE + at % data), sizeof done);
+          note_delivery(c, done.gpu_start_ns, done.gpu_end_ns, deferred_logs);
+          note_gpu_time(c, done.gpu_start_ns, done.gpu_end_ns, deferred_logs);
           if (g_trace) {
             std::lock_guard<std::mutex> tracing(trace_lock_);
             if (!trace_base_ns_) trace_base_ns_ = done.gpu_start_ns;
             auto it = posted_text_.find({q.create.obj_id, h.seqno});
-            say("cb %s: seq %llu from %.1f ms ran %.1f ms:%s", c.name.c_str(), (unsigned long long)h.seqno,
+            deferred_logs->push_back(format_log(
+                "cb %s: seq %llu from %.1f ms ran %.1f ms:%s", c.name.c_str(), (unsigned long long)h.seqno,
                 (static_cast<double>(done.gpu_start_ns) - static_cast<double>(trace_base_ns_)) / 1e6,
-                (done.gpu_end_ns - done.gpu_start_ns) / 1e6, it != posted_text_.end() ? it->second.c_str() : " ?");
+                (done.gpu_end_ns - done.gpu_start_ns) / 1e6, it != posted_text_.end() ? it->second.c_str() : " ?"));
             if (it != posted_text_.end()) posted_text_.erase(it);
             if (posted_text_.size() > 4096) posted_text_.clear();
           }
@@ -2872,7 +2901,8 @@ class Host {
   // part's own end by the GPU's waits between parts (wire.rs RgfxCbComplete), so a gap measured
   // from it counts those waits too. The host cannot tell such a buffer apart: it does not offer
   // RGFX_FEATURE_CB_PARTS, so no RGFX_CMD_COMMAND_BUFFER_PART reaches it.
-  void note_delivery(Client& c, uint64_t start_ns, uint64_t end_ns) {
+  void note_delivery(Client& c, uint64_t start_ns, uint64_t end_ns,
+                     std::vector<std::string>* deferred_logs) {
     if (!end_ns || end_ns < start_ns) return;
     const uint64_t now = record_now_ns();
     if (now < end_ns) return;
@@ -2897,13 +2927,14 @@ class Host {
       if (!got95 && seen >= want95) { p95 = static_cast<uint64_t>(i); got95 = true; }
       if (!got99 && seen >= want99) { p99 = static_cast<uint64_t>(i); got99 = true; }
     }
-    say("delivery (an upper bound: a buffer split between encoders counts its later parts): %s: %llu "
+    deferred_logs->push_back(format_log(
+        "delivery (an upper bound: a buffer split between encoders counts its later parts): %s: %llu "
         "completions over a %.1f s window, the GPU ran %.1f ms of them, each seen this long after the "
         "GPU ended it: p50 %llu ms, p95 %llu ms, p99 %llu ms, max %llu ms, mean %llu ms",
         c.name.c_str(), (unsigned long long)c.lat_count, (now - c.lat_first_ns) / 1e9,
         c.lat_run_ns / 1e6, (unsigned long long)p50, (unsigned long long)p95,
         (unsigned long long)p99, (unsigned long long)c.lat_max_ms,
-        (unsigned long long)(c.lat_sum_ms / (c.lat_count ? c.lat_count : 1)));
+        (unsigned long long)(c.lat_sum_ms / (c.lat_count ? c.lat_count : 1))));
     c.lat_first_ns = now;
     memset(c.lat_ms, 0, sizeof c.lat_ms);
     c.lat_count = c.lat_sum_ms = c.lat_max_ms = c.lat_run_ns = 0;
@@ -2918,7 +2949,8 @@ class Host {
   // a start from well before. Latched from such a start the window is already past a second at its
   // first sample, so the line fires at once on a handful of buffers and reports that buffer's age
   // as the span it covers - "4 command buffers in 8079.96 s" for about a second of observing them.
-  void note_gpu_time(Client& c, uint64_t start_ns, uint64_t end_ns) {
+  void note_gpu_time(Client& c, uint64_t start_ns, uint64_t end_ns,
+                     std::vector<std::string>* deferred_logs) {
     if (!start_ns || end_ns < start_ns) return;
     const uint64_t now = record_now_ns();
     ++c.gpu_buffers;
@@ -2926,12 +2958,13 @@ class Host {
     if (end_ns - start_ns > c.gpu_longest_ns) c.gpu_longest_ns = end_ns - start_ns;
     if (!c.gpu_first_ns) c.gpu_first_ns = now;
     if (now - c.gpu_first_ns < 1000000000ull) return;
-    VERBOSE("the GPU: %s: %llu command buffers in %.2f s, %.1f ms of the GPU's time (longest %.1f); posted %llu "
-            "(%llu KiB): %llu render passes, %llu draws, %llu blit and %llu compute encoders, %llu dispatches",
-            c.name.c_str(), (unsigned long long)c.gpu_buffers, (now - c.gpu_first_ns) / 1e9, c.gpu_ns / 1e6,
-            c.gpu_longest_ns / 1e6, (unsigned long long)c.posted_buffers, (unsigned long long)(c.posted_bytes >> 10),
-            (unsigned long long)c.passes, (unsigned long long)c.draws, (unsigned long long)c.blits,
-            (unsigned long long)c.computes, (unsigned long long)c.dispatches);
+    deferred_logs->push_back(format_log(
+        "the GPU: %s: %llu command buffers in %.2f s, %.1f ms of the GPU's time (longest %.1f); posted %llu "
+        "(%llu KiB): %llu render passes, %llu draws, %llu blit and %llu compute encoders, %llu dispatches",
+        c.name.c_str(), (unsigned long long)c.gpu_buffers, (now - c.gpu_first_ns) / 1e9, c.gpu_ns / 1e6,
+        c.gpu_longest_ns / 1e6, (unsigned long long)c.posted_buffers, (unsigned long long)(c.posted_bytes >> 10),
+        (unsigned long long)c.passes, (unsigned long long)c.draws, (unsigned long long)c.blits,
+        (unsigned long long)c.computes, (unsigned long long)c.dispatches));
     c.gpu_buffers = c.gpu_ns = c.gpu_longest_ns = c.gpu_first_ns = 0;
     c.posted_buffers = c.posted_bytes = c.passes = c.computes = c.blits = c.draws = c.dispatches = 0;
   }
@@ -3495,11 +3528,25 @@ class Host {
                   uint64_t not_before_ns) {
     *copied = 0;
     if (!display_out_) return kIOReturnUnsupported;
-    if (surface == 0 || !display_out_->showing()) {
+    if (surface == 0) {
       // None: the app's layer hides too, so the panel link's pictures show under it.
-      if (surface == 0) display_out_->hide();
-      present_none(surface == 0 ? nullptr : "the app shows nothing");
-      return surface == 0 ? kIOReturnSuccess : kIOReturnUnsupported;
+      display_out_->hide();
+      present_none(nullptr);
+      return kIOReturnSuccess;
+    }
+    if (!display_out_->showing()) {
+      // Pace swaps only when the app reported no visible display surface, waking on resume or fallback.
+      present_none("the app shows nothing");
+      if (!display_out_->wait_until_showing(std::chrono::milliseconds(kHiddenPresentWaitMs)))
+        return kIOReturnUnsupported;
+      // Do not charge hidden-display pacing to the frame hint's swap-to-picture duration.
+      since_ns = 0;
+    }
+    // Follow the physical display's live period when thermal or power caps slow it below the guest rate.
+    if (period_ns) {
+      const int64_t clamped = display_clamp_period_ns(static_cast<int64_t>(period_ns),
+                                                      display_out_->display_period_ns());
+      if (clamped > 0) period_ns = static_cast<uint64_t>(clamped);
     }
     std::unique_lock<std::mutex> hold(present_lock_);
     if (surface == refused_surface_) return kIOReturnUnsupported;
@@ -3734,6 +3781,7 @@ class Host {
   // Keep above worst-case Mali-G68 shader-compile / tile-flush spikes during app transitions so
   // confirmed draws aren't dropped as false 50 ms timeouts.
   static constexpr int kPresentDrawnMs = 250;  // how long a present waits for its picture
+  static constexpr int kHiddenPresentWaitMs = 500;  // paces backgrounded-app presents to ~2 Hz while keeping panel-link fallback alive
   std::atomic<uint64_t> presents_not_drawn_{0};
   FrameHint frame_hint_{say};  // the host's part of each frame, for Android's performance hints
   enum class CopyState : uint8_t { kPending, kDrawn, kRefused };

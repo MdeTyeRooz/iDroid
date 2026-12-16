@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <new>
 #include <utility>
 #include <vector>
 
@@ -47,6 +48,7 @@
 #include "darwin.h"
 #include "download.h"
 #include "loader.h"
+#include "lock.h"
 #include "log.h"
 #include "memobj.h"
 #include "path.h"
@@ -496,6 +498,8 @@ Sys do_stat(const char* host_path, bool follow, uint64_t out, const struct stat*
   d::apply_guest_mode(st, host_path, -1, follow);
   d::stat_from_linux(st, gp<d::stat64_>(out));
   gp<d::stat64_>(out)->flags = d::get_guest_flags(host_path, -1, follow);
+  if (int64_t sec, nsec; d::get_guest_crtime(host_path, -1, follow, &sec, &nsec))
+    gp<d::stat64_>(out)->birthtime = {sec, nsec};
   if (int32_t dev = volume_dev(host_path); dev >= 0) gp<d::stat64_>(out)->dev = dev;
   return Sys::ok();
 }
@@ -1069,12 +1073,10 @@ struct RwQueue {
 constexpr int kRwQueues = 512;
 constexpr int64_t kRwIdleSeconds = 10;  // XNU frees a queue nobody used for this long
 RwQueue g_rw_queues[kRwQueues];
-std::atomic<int> g_rw_lock{0};
+Lock g_rw_lock;
 
-void rw_table_lock() {
-  while (g_rw_lock.exchange(1, std::memory_order_acquire)) sched_yield();
-}
-void rw_table_unlock() { g_rw_lock.store(0, std::memory_order_release); }
+void rw_table_lock() { g_rw_lock.lock(); }
+void rw_table_unlock() { g_rw_lock.unlock(); }
 
 // The lock's queue, made if it has none. Null when every queue has waiters.
 RwQueue* rw_queue(uint64_t addr) {
@@ -1291,7 +1293,7 @@ struct UlockWaiters {
 };
 constexpr int kUlockSlots = 512;
 UlockWaiters g_ulock_waiters[kUlockSlots];
-std::atomic<int> g_ulock_waiters_lock{0};
+Lock g_ulock_waiters_lock;
 
 }  // namespace
 
@@ -1302,13 +1304,13 @@ void reset_sync_after_fork() {
   memobj::reset_lock_after_fork();
   vm::reset_reclaim_lock_after_fork();
   for (auto& w : g_ulock_waiters) w = {0, 0};
-  g_ulock_waiters_lock.store(0);
+  new (&g_ulock_waiters_lock) Lock();
   for (auto& g : g_mutex_grants) {
     g.addr.store(0);
     g.grants.store(0);
   }
   for (auto& q : g_rw_queues) q = RwQueue{};
-  g_rw_lock.store(0);
+  new (&g_rw_lock) Lock();
 }
 
 namespace {
@@ -1334,36 +1336,28 @@ Sys psynch_mutexdrop(uint64_t m) {
   return Sys::ok(0);
 }
 
-void ulock_waiters_lock() {
-  while (g_ulock_waiters_lock.exchange(1, std::memory_order_acquire)) sched_yield();
-}
-void ulock_waiters_unlock() { g_ulock_waiters_lock.store(0, std::memory_order_release); }
-
 void ulock_waiter_enter(uint64_t addr) {
-  ulock_waiters_lock();
+  Hold h(g_ulock_waiters_lock);
   int free_slot = -1;
   for (int i = 0; i < kUlockSlots; ++i) {
     if (g_ulock_waiters[i].n > 0 && g_ulock_waiters[i].addr == addr) {
       ++g_ulock_waiters[i].n;
-      ulock_waiters_unlock();
       return;
     }
     if (free_slot < 0 && g_ulock_waiters[i].n == 0) free_slot = i;
   }
   if (free_slot >= 0) g_ulock_waiters[free_slot] = {addr, 1};
-  ulock_waiters_unlock();
 }
 
 // Leaves and returns the waiters that remain.
 int ulock_waiter_leave(uint64_t addr) {
-  ulock_waiters_lock();
+  Hold h(g_ulock_waiters_lock);
   int left = 0;
   for (auto& w : g_ulock_waiters)
     if (w.n > 0 && w.addr == addr) {
       left = --w.n;
       break;
     }
-  ulock_waiters_unlock();
   return left;
 }
 
@@ -1725,6 +1719,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       d::apply_guest_mode(st, hp, fd);
       d::stat_from_linux(st, gp<d::stat64_>(a[1]));
       gp<d::stat64_>(a[1])->flags = d::get_guest_flags(hp, fd);
+      if (int64_t sec, nsec; d::get_guest_crtime(hp, hp ? -1 : fd, !S_ISLNK(st.st_mode), &sec, &nsec))
+        gp<d::stat64_>(a[1])->birthtime = {sec, nsec};
       if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) {
         int32_t dev = hp ? volume_dev(hp) : volume_dev(fd);
         if (dev >= 0) gp<d::stat64_>(a[1])->dev = dev;
@@ -2684,6 +2680,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           [](int dsig) {
             int lsig = proc::darwin_signal_to_linux(dsig);
             if (lsig <= 0) return;
+            proc::post_signal(proc::self_pid(), dsig);
             if (!guest_signal_is_caught(dsig)) {
               ILOG(kMissing, "aio signal %d: guest signal has no handler", dsig);
               return;

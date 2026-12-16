@@ -176,11 +176,10 @@ final class Gpu {
                 // The frames go to this app's window through the relay the package carries for a
                 // host of another user (the development boot's): for this one it only connects.
                 // For debugging, a file gpu-host.args beside the root, one argument a line: the
-                // host's options in place of -v (--trace: a line for each command buffer), after
-                // the driver's, so that they can change them.
+                // host's options (-v, --trace: a line for each command buffer), after
+                // the driver's, so that they can change them. Production boots omit -v.
                 List<String> cmd = a.command(c, host);
-                List<String> flags = Kernel.lines(new File(home, "gpu-host.args"));
-                if (flags.isEmpty()) cmd.add("-v"); else cmd.addAll(flags);
+                cmd.addAll(hostFlags(home));
                 // The pictures are the guest's panel (--mode): the app lays the panel out by
                 // them, and the identity says what the guest was told to draw. A watch's stay the
                 // iPhone's, as its case is sized from the watch's own (PanelView, WatchCase).
@@ -480,6 +479,10 @@ final class Gpu {
         return available;
     }
 
+    static List<String> hostFlags(File home) {
+        return Kernel.lines(new File(home, "gpu-host.args"));
+    }
+
     static boolean preferTurnip(File home, String stamp, Device device) {
         return preferTurnip(home, stamp, device, prefersTurnipSoc());
     }
@@ -669,23 +672,35 @@ final class Gpu {
         // PanelView caps only its own window and layer requests at 60 Hz while saver
         // is on, and lets them back to the guest's rate when saver goes off. While
         // saver is on the guest may pace above the 60 Hz panel until saver turns off.
-        // Settings' refresh rate lowers that rate, for this boot, the same way: the guest then
-        // paces its frames at the limit and PanelView asks the panel for its reported rate.
-        // Keep 60 Hz on small-floor GPUs (e.g. 2-core Mali-G57) so high-refresh panels do not saturate them.
-        float allowed = allowedRate(c, small);
-        int limit = RefreshMode.current(c).hz;
-        if (limit > 0 && allowed > limit) allowed = limit;
-        if (allowed >= 10) Collections.addAll(o, "--refresh", String.valueOf(Math.round(allowed)));
+        // Settings' refresh rate picks the target for this boot: AUTO keeps 60 Hz on small-floor
+        // GPUs (e.g. Mali-G57/G68) so high-refresh panels do not saturate them by default, while
+        // explicit 120 Hz unlocks up to 120 Hz on high-refresh displays.
+        RefreshMode mode = RefreshMode.current(c);
+        int rate = resolveRefreshRate(allowedRate(c, false), allowedRate(c, true), small, mode);
+        if (rate >= 10) Collections.addAll(o, "--refresh", String.valueOf(rate));
         return o;
     }
 
     /**
-     * The refresh rate Settings gives iOS from the next boot: as fast as the screen allows, or
-     * lowered to 60 or 30 Hz (steadier motion and less battery; the least work for a slow
-     * processor). The one source of the guest's --refresh, with allowedRate.
+     * Resolves the guest's --refresh Hz from the display's uncapped and 60 Hz-capped allowed
+     * rates, whether the GPU is small-floor, and Settings' RefreshMode. AUTO keeps small-floor
+     * GPUs at 60 Hz by default, whereas explicit HZ120 unlocks up to 120 Hz (still bounded by
+     * what the display and Android allow).
+     */
+    static int resolveRefreshRate(float allowedUncapped, float allowedSmallCapped, boolean small, RefreshMode mode) {
+        float allowed = (small && mode != RefreshMode.HZ120) ? allowedSmallCapped : allowedUncapped;
+        if (mode.hz > 0 && allowed > mode.hz) allowed = mode.hz;
+        return allowed >= 10 ? Math.round(allowed) : 0;
+    }
+
+    /**
+     * The refresh rate Settings gives iOS from the next boot: Auto, up to 120 Hz, or lowered to
+     * 60 or 30 Hz (steadier motion and less battery; the least work for a slow processor). The
+     * one source of the guest's --refresh, with allowedRate.
      */
     enum RefreshMode {
         AUTO(R.string.settings_refresh_auto, R.string.settings_refresh_auto_detail, 0),
+        HZ120(R.string.settings_refresh_120, R.string.settings_refresh_120_detail, 120),
         HZ60(R.string.settings_refresh_60, R.string.settings_refresh_60_detail, 60),
         HZ30(R.string.settings_refresh_30, R.string.settings_refresh_30_detail, 30);
 
@@ -745,7 +760,8 @@ final class Gpu {
         float active = now.getRefreshRate();
         if (external) return saver ? Math.min(active, 60f) : active;
         float peak = Settings.System.getFloat(c.getContentResolver(), "peak_refresh_rate", 0);
-        if (saver) peak = Math.min(peak == 0 ? 60 : peak, 60);
+        int oneUiMode = Settings.Secure.getInt(c.getContentResolver(), "refresh_rate_mode", -1);
+        peak = effectivePeak(peak, oneUiMode, saver);
         float allowed = 0;
         // No known cap (no setting): keep the fastest mode at this resolution, as
         // before. With a cap but no mode fitting under it, clamp to the cap.
@@ -789,6 +805,14 @@ final class Gpu {
             }
         }
         f.delete();
+    }
+
+    /** Resolves effective peak refresh rate from peak_refresh_rate, One UI refresh_rate_mode, and battery saver. */
+    static float effectivePeak(float peak, int oneUiMode, boolean saver) {
+        // Samsung One UI refresh_rate_mode: 0 = Standard (60 Hz), 1 = Adaptive, 2 = High.
+        if (oneUiMode == 0) peak = Math.min(peak == 0 ? 60 : peak, 60);
+        if (saver) peak = Math.min(peak == 0 ? 60 : peak, 60);
+        return peak;
     }
 
     /** The bundle's files (those under `from` in the package) into `to`, where they differ; false where the package has none. */

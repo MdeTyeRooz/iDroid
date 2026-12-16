@@ -208,6 +208,11 @@
     <string name="stop_on_remove">Matikan iOS saat digeser keluar</string>
     <string name="stop_on_remove_detail">Menghapus iPhone dari aplikasi terbaru Android mengakhiri sesi. Data yang belum disimpan bisa hilang. Kembali ke layar utama tetap menjalankan iOS.</string>
     <string name="settings_pip_off">Pindahkan %1$s ke latar belakang saat Anda kembali ke layar utama Android</string>
+    <string name="settings_island">Potongan atas</string>
+    <string name="settings_island_off">Nonaktif</string>
+    <string name="settings_island_island">Dynamic Island</string>
+    <string name="settings_island_notch">Notch</string>
+    <string name="settings_island_note">Hanya tampilan: menggambar notch atau Dynamic Island di atas panel. Area aman dan interaksi island tamu tidak berubah.</string>
     <string name="settings_watch_charger">Jam di pengisi daya</string>
     <string name="settings_watch_charger_on">Mengisi daya bersama ponsel ini, dan menampilkan Mode Nakas saat dibiarkan</string>
     <string name="settings_watch_charger_off">Di pergelangan tangan, berjalan dengan baterainya sendiri</string>
@@ -237,6 +242,8 @@
     <string name="settings_refresh">Kecepatan refresh</string>
     <string name="settings_refresh_auto">Otomatis</string>
     <string name="settings_refresh_auto_detail">Otomatis: merender mengikuti kecepatan refresh layar ini</string>
+    <string name="settings_refresh_120">120 Hz (120 FPS)</string>
+    <string name="settings_refresh_120_detail">120 Hz: gerakan paling mulus pada layar 120 Hz (beban GPU dan baterai lebih tinggi)</string>
     <string name="settings_refresh_60">60 Hz</string>
     <string name="settings_refresh_60_detail">60 Hz: gerakan lebih stabil dan hemat baterai</string>
     <string name="settings_refresh_30">30 Hz (perangkat kelas bawah)</string>

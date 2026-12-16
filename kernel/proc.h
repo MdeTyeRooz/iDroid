@@ -25,6 +25,18 @@ void* shared_slot(const char* name, size_t size);
 std::atomic<uint32_t>* events_word();
 bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, int32_t* status);
 
+// EVFILT_SIGNAL: a signal posted to guest process `pid`, counted per signal number so a
+// watching kevent gets it whether the signal is masked, ignored or handled. Only counted
+// while that process has a signal watch. All of them take the process table lock, so none may
+// be called while it is held: post after releasing it.
+void post_signal(int32_t pid, int dsig);
+uint32_t signal_posts(int32_t pid, int dsig);
+// Whether this process has an EVFILT_SIGNAL watch (a posted signal then wakes its watcher).
+void set_signal_watched(bool on);
+// Sets the watch and returns its post count for `dsig` in one lock hold, so a post cannot
+// slip between the two steps of registering a watch.
+uint32_t watch_signal(int32_t dsig);
+
 // Resolves `guest_path` to its canonical guest path (falling back to `guest_path` if resolution
 // fails), opens and holds the executable for csops, and stores path, comm, and image under the
 // process table lock. Writes the stored path to `canonical_out` when non-null.

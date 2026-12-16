@@ -197,6 +197,11 @@
     <string name="stop_on_remove">移除工作時關閉 iOS</string>
     <string name="stop_on_remove_detail">從 Android 最近使用的應用程式移除 iPhone 會結束目前工作階段，未儲存的內容可能遺失。只回到主畫面仍會繼續執行。</string>
     <string name="settings_pip_off">返回安卓桌面時，將 %1$s 放到後臺</string>
+    <string name="settings_island">頂部缺口</string>
+    <string name="settings_island_off">關閉</string>
+    <string name="settings_island_island">動態島</string>
+    <string name="settings_island_notch">瀏海</string>
+    <string name="settings_island_note">僅外觀: 在面板上繪製瀏海或動態島。客系統的安全區域和動態島互動不受影響。</string>
     <string name="settings_watch_charger">手錶放在充電器上</string>
     <string name="settings_watch_charger_on">隨手機充電，閒置時進入床頭鐘模式</string>
     <string name="settings_watch_charger_off">戴在手上，使用電池</string>
@@ -217,6 +222,8 @@
     <string name="settings_refresh">重新整理率</string>
     <string name="settings_refresh_auto">自動</string>
     <string name="settings_refresh_auto_detail">自動：按此螢幕的重新整理率繪製</string>
+    <string name="settings_refresh_120">120 Hz（120 FPS）</string>
+    <string name="settings_refresh_120_detail">120 Hz：在 120 Hz 螢幕上獲得最流暢的畫面（GPU 與耗電較高）</string>
     <string name="settings_refresh_60">60 Hz</string>
     <string name="settings_refresh_60_detail">60 Hz：畫面更平穩，也更省電</string>
     <string name="settings_refresh_30">30 Hz（低配裝置）</string>

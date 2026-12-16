@@ -218,6 +218,14 @@ final class Kernel {
         boolean requestsGpu = BootStats.requestsGpu(cmd);
         if (device.ios()) Locales.apply(c, new File(home, "root"));  // Android's languages, region, clock format
         if (program.isEmpty()) cmd.add("/sbin/launchd"); else cmd.addAll(program);
+        if (device == Device.PHONE && program.isEmpty() && !extra.contains("--panel-socket") && Setup.firstBoot(c)) {
+            try {
+                if (ContainerDatabase.setAsideIfZero(new File(home, "root").toPath()))
+                    Log.w(TAG, "First boot: saved zero-filled references.sqlite3 as references.sqlite3.zero");
+            } catch (IOException | SecurityException | UnsupportedOperationException e) {
+                Log.w(TAG, "Cannot check the first boot's container database", e);
+            }
+        }
         File ended = new File(home, "ikernel.reboot");
         ended.delete();  // what an earlier system said as it ended
         final int thisBoot = generation;
@@ -395,6 +403,10 @@ final class Kernel {
      * never takes the old one's last moments for the new one running.
      */
     static synchronized void switchTo(Context c, Device d) {
+        // A device switch ends this boot and starts another: close the old audio link before
+        // its guest is killed, so no reader is left on the old device's socket. The next
+        // Activity.onStart obtains a fresh link bound to the new guest's audio socket.
+        AudioLink.stopLive();
         BackgroundService.stop();
         if (!d.ios()) WifiLink.stop();
         ExitReport.finish();
@@ -591,6 +603,14 @@ final class Kernel {
             synchronized (Kernel.class) {
                 if (process != p) return;  // an old watcher must not stop a newer boot's listener
                 closeVideo();  // includes an unexpected exit, with no reboot marker
+                // The guest process is gone, however it ended (halt, restart or crash), and
+                // this watcher still owns the current process. Retire the process-wide audio
+                // reader here too: a crash need not go through shutdown()/onEnd, and it can
+                // happen after the Activity's boot watcher has timed out. Retire by boot
+                // identity: the process check above keeps an old watcher out, and this keeps
+                // an exiting guest from stopping a reader already captured for its
+                // replacement (whose start() would then silently find running == false).
+                AudioLink.stopLive(boot);
             }
             boolean restart;
             synchronized (bootLock) {
@@ -621,6 +641,10 @@ final class Kernel {
 
     /** Powers the phone off: ends every guest process. */
     static synchronized void shutdown() {
+        // Every process-owned termination path reaches here, including Kernel.restart() from
+        // BackgroundService when the panel is swiped away with shut-down-on-remove enabled.
+        // That path bypasses onEnd and switchTo, so close the speaker reader here as well.
+        AudioLink.stopLive();
         BackgroundService.stop();
         WifiLink.stop();
         ExitReport.finish();

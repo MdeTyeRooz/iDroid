@@ -4,15 +4,20 @@
 // from a small tree answers the registry MIG routines as XNU's IOUserClient does.
 //   scripts/test-host.sh
 #include <pthread.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -31,6 +36,7 @@
 #include "../../kernel/proc.h"
 #include "../../kernel/scaler.h"
 #include "../../kernel/shm.h"
+#include "../../kernel/trap.h"
 #include "../../kernel/vm.h"
 
 // The rest of the kernel is not part of this unit: the host hooks iokit.cpp links against
@@ -43,11 +49,13 @@ char g_exe_path[1024] = {};
 // No thread starts: the last one asked for is kept, for a test to run its body itself.
 static int g_thread_spawns = 0;
 static void* (*g_thread_body)(void*) = nullptr;
+static bool g_run_host_threads = false;
 // The caller gets the handle of a real thread, one that does nothing, since it detaches what it
-// is given; the test runs the body itself where it wants it run.
-int create_host_thread(pthread_t* thread, const pthread_attr_t*, void* (*body)(void*), void*) {
+// is given; the test runs the body itself where it wants it run, unless g_run_host_threads is set.
+int create_host_thread(pthread_t* thread, const pthread_attr_t* attr, void* (*body)(void*), void* arg) {
   ++g_thread_spawns;
   g_thread_body = body;
+  if (g_run_host_threads) return pthread_create(thread, attr, body, arg);
   return pthread_create(thread, nullptr, [](void*) -> void* { return nullptr; }, nullptr);
 }
 
@@ -101,6 +109,20 @@ uint64_t absolute_time() {
 }
 }  // namespace commpage
 
+static constexpr uint32_t kSwapSurfBase = 100;
+static constexpr size_t kSwapSurfCount = 32;
+static constexpr uint32_t kInvalidLayoutSurf = kSwapSurfBase + kSwapSurfCount - 1;
+static std::atomic<int> g_swap_surf_holds[kSwapSurfCount];
+static std::mutex g_swap_test_lock;
+static std::condition_variable g_swap_test_cv;
+static pthread_t g_swap_main_tid;
+static bool g_swap_track_presents = false;
+static std::vector<uint32_t> g_swap_presented;
+static std::vector<std::pair<uint64_t, uint64_t>> g_swap_signaled;
+static uint32_t g_swap_block_on_surface = 0;
+static bool g_swap_blocked = false;
+static bool g_swap_release = false;
+
 namespace gpu {
 bool available = false, excluded = false, is_hosted = false;
 static std::vector<Shown> shown_swaps;  // what the host's screen has shown, told once
@@ -112,10 +134,20 @@ int32_t open(uint32_t) { return 0; }
 void close(uint32_t) {}
 int32_t method(uint32_t, uint32_t, const std::vector<uint64_t>&, const std::string&, uint64_t,
                std::vector<uint64_t>&, std::vector<uint8_t>&) { return 0; }
+int32_t method_view(uint32_t, uint32_t, std::span<const uint64_t>, std::string_view, uint64_t,
+                    std::span<uint64_t>, std::vector<uint8_t>&) { return 0; }
 uint64_t event_port_open() { return 0; }
 int32_t event_method(uint64_t, uint32_t, const std::vector<uint64_t>&, std::vector<uint64_t>&) { return 0; }
+int32_t event_method_view(uint64_t, uint32_t, std::span<const uint64_t>, std::span<uint64_t>) { return 0; }
 bool event_wait(uint64_t, uint64_t, uint32_t) { return true; }
-void event_signal(uint64_t, uint64_t) {}
+void event_signal(uint64_t name, uint64_t value) {
+  if (!g_swap_track_presents) return;
+  {
+    std::lock_guard<std::mutex> lock(g_swap_test_lock);
+    g_swap_signaled.emplace_back(name, value);
+  }
+  g_swap_test_cv.notify_all();
+}
 gpulink::SwapResult swap_surface(uint32_t, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint64_t, uint64_t,
                                  uint32_t, uint64_t) {
   return gpulink::SwapResult::Separate;
@@ -155,7 +187,11 @@ void power(bool) {}
 void brightness(uint32_t) {}
 void sensor_interval(Sensor, uint32_t) {}
 void set_scanout(bool (*)(Picture*), void (*)()) {}
-void changed(bool) { ++g_changed_calls; }
+static void (*g_changed_hook)() = nullptr;
+void changed(bool) {
+  ++g_changed_calls;
+  if (g_changed_hook) g_changed_hook();
+}
 void cursor_image(uint32_t w, uint32_t h, const uint8_t* rgba) {
   ++g_cursor_rec.img_calls;
   g_cursor_rec.img_w = w;
@@ -189,10 +225,20 @@ namespace wifi {
 bool enabled() { return false; }
 }  // namespace wifi
 
+namespace trap {
+// Use the host's checked write, so real unmapped and protected pages fail.
+bool copy_out(uint64_t dst, const void* src, size_t n) {
+  if (!vm::range_in_guest(dst, n)) return false;
+  iovec local{const_cast<void*>(src), n}, remote{reinterpret_cast<void*>(dst), n};
+  return process_vm_writev(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
+}
+}  // namespace trap
+
 static uint8_t g_fake_cursor_bgra[128 * 128 * 4];
 static uint8_t g_fake_desktop_bgra[64 * 64 * 4];
 
 namespace iosurface {
+static std::vector<uint8_t> g_reply{0x11, 0x22, 0x33, 0x44};
 bool hold(uint32_t id, Props* out, void** base) {
   if (!out || !base) return false;
   if (id == 9) {
@@ -221,24 +267,64 @@ bool hold(uint32_t id, Props* out, void** base) {
     *base = g_fake_desktop_bgra;
     return true;
   }
+  if (id >= kSwapSurfBase && id < kSwapSurfBase + kSwapSurfCount) {
+    *out = Props{};
+    out->width = 64;
+    out->height = 64;
+    out->bytes_per_row = 64 * 4;
+    out->bytes_per_element = 4;
+    out->element_width = 1;
+    out->element_height = 1;
+    out->alloc_size = sizeof g_fake_desktop_bgra;
+    out->pixel_format = 0x42475241u;  // 'BGRA'
+    if (id == kInvalidLayoutSurf) out->plane_count = 2;  // rejected by valid_picture_layout
+    *base = g_fake_desktop_bgra;
+    g_swap_surf_holds[id - kSwapSurfBase].fetch_add(1, std::memory_order_acq_rel);
+    if (id != kInvalidLayoutSurf && g_swap_track_presents && !pthread_equal(pthread_self(), g_swap_main_tid)) {
+      std::lock_guard<std::mutex> lock(g_swap_test_lock);
+      g_swap_presented.push_back(id);
+      g_swap_test_cv.notify_all();
+    }
+    return true;
+  }
   return false;
 }
-void unhold(uint32_t) {}
+void unhold(uint32_t id) {
+  if (id >= kSwapSurfBase && id < kSwapSurfBase + kSwapSurfCount) {
+    g_swap_surf_holds[id - kSwapSurfBase].fetch_sub(1, std::memory_order_acq_rel);
+    std::lock_guard<std::mutex> lock(g_swap_test_lock);
+    g_swap_test_cv.notify_all();
+  }
+}
 void cpu_reads(uint32_t) {}
 void cpu_writes(uint32_t) {}
-int32_t method(uint32_t, const std::vector<uint64_t>&, const std::string&, const Props*,
-               std::vector<uint64_t>&, std::vector<uint8_t>&) { return -1; }
+int32_t method(uint32_t selector, const std::vector<uint64_t>&, const std::string&, const Props*,
+               std::vector<uint64_t>&, std::vector<uint8_t>& bytes) {
+  if (selector != 10) return -1;
+  bytes = g_reply;
+  return 0;
+}
+int32_t method_view(uint32_t selector, std::span<const uint64_t>, std::string_view, const Props*,
+                    std::span<uint64_t>, std::vector<uint8_t>& bytes) {
+  if (selector != 10) return -1;
+  bytes = g_reply;
+  return 0;
+}
 uint64_t trap(uint32_t, const uint64_t*) { return 0; }
 }  // namespace iosurface
 
 namespace scaler {
-int32_t method(uint32_t, const std::string&) { return 0; }
+int32_t method(uint32_t, std::string_view) { return 0; }
 bool knows(const iosurface::Props&) { return false; }
 void copy(const iosurface::Props&, const uint8_t*, Rect, const iosurface::Props&, uint8_t*, Box, uint32_t, bool) {}
 }  // namespace scaler
 
 namespace ipc {
 mig::Kobj kobject_of(uint32_t name, uint64_t* data) {
+  if (name >= 0x3000 && name < 0x3100) {
+    if (data) *data = gpu::kEventPortTag | (name - 0x3000);
+    return mig::Kobj::kIoConnect;
+  }
   if (name >= 0x4000) {
     if (data) *data = name - 0x4000;
     return mig::Kobj::kIoObject;
@@ -337,6 +423,8 @@ static int32_t ask(uint32_t id, uint32_t kobj_data, const std::string& data, std
   rq.kobj_data = kobj_data;
   rq.data = reinterpret_cast<const uint8_t*>(data.data());
   rq.data_size = static_cast<uint32_t>(data.size());
+  rq.body = rq.data;
+  rq.size = 24 + rq.data_size;
   mig::ReplySpec out;
   if (!iokit::serve(kind, rq, out)) return 0x7fffffff;
   if (payload) payload->assign(out.payload.begin(), out.payload.end());
@@ -502,6 +590,8 @@ static uint64_t ask_port(uint32_t id, mig::Kobj kind, uint64_t kobj_data, const 
   rq.kobj_data = kobj_data;
   rq.data = reinterpret_cast<const uint8_t*>(data.data());
   rq.data_size = static_cast<uint32_t>(data.size());
+  rq.body = rq.data;
+  rq.size = 24 + rq.data_size;
   mig::ReplySpec out;
   if (!iokit::serve(kind, rq, out) || out.ret || out.ports.size() != 1 || out.ports[0] < 0x4000) return ~0ull;
   return out.ports[0] - 0x4000;
@@ -547,6 +637,70 @@ static void test_swap() {
   check(true, true, false, true, Result::Held, 12);
   check(true, true, true, false, Result::Copied, 123);
   check(true, true, true, true, Result::Released, 123);
+}
+
+static void test_surface_copyout() {
+  std::string match;
+  putCStr(match, "<dict><key>IOProviderClass</key><string>IOSurfaceRoot</string></dict>");
+  const uint64_t iter = ask_port(2804, mig::Kobj::kIoObject, 0, match);
+  const uint64_t node = ask_port(2802, mig::Kobj::kIoIterator, iter);
+  const uint64_t conn = ask_port(2862, mig::Kobj::kIoObject, node, std::string(4, '\0'));
+  expect("open IOSurfaceRoot", conn != ~0ull, 1);
+  if (conn == ~0ull) return;
+  auto read_value = [&](uint64_t dst, size_t cap, std::string* payload = nullptr) {
+    std::string req;
+    put32(req, 10);  // IOSurfaceGetValue
+    put32(req, 0);   // input scalars
+    put32(req, 0);   // inband input
+    put64(req, 0);   // out-of-line input
+    put64(req, 0);
+    put32(req, 0);   // inband output capacity
+    put32(req, 0);   // output scalars
+    put64(req, dst);
+    put64(req, cap);
+    return ask(2865, static_cast<uint32_t>(conn), req, payload, mig::Kobj::kIoConnect);
+  };
+  const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+  void* mem = mmap(reinterpret_cast<void*>(vm::kAllocHint), page * 2,
+                   PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  const uint64_t dst = reinterpret_cast<uint64_t>(mem);
+  const bool mapped = mem != MAP_FAILED && vm::range_in_guest(dst, page * 2);
+  expect("map guest copyout pages", mapped, 1);
+  if (!mapped) {
+    if (mem != MAP_FAILED) munmap(mem, page * 2);
+    return;
+  }
+  std::string payload;
+  expect("surface OOL reply to writable page", read_value(dst, page, &payload), 0);
+  expect("surface OOL reply bytes", memcmp(mem, iosurface::g_reply.data(), 4) == 0, 1);
+  uint64_t written = 0;
+  if (payload.size() == 16) memcpy(&written, payload.data() + 8, sizeof written);
+  expect("surface OOL reply reports written size", written == 4, 1);
+  memset(mem, 0x5a, 4);
+  expect("surface OOL reply rejects short capacity", read_value(dst, 3),
+         static_cast<int32_t>(0xe00002db));  // kIOReturnNoSpace
+  expect("short capacity leaves destination unchanged", *static_cast<uint32_t*>(mem) == 0x5a5a5a5a, 1);
+  expect("surface OOL reply rejects address outside guest range", read_value(1, page),
+         static_cast<int32_t>(0xe00002c2));  // kIOReturnBadArgument
+  for (int mode = 0; mode < 3; ++mode) {
+    const pid_t child = fork();
+    if (child == 0) {
+      if (mode == 2) {
+        if (munmap(mem, page * 2)) _exit(2);
+      } else if (mprotect(mem, page * 2, mode == 0 ? PROT_NONE : PROT_READ)) {
+        _exit(2);
+      }
+      _exit(read_value(dst, page) == static_cast<int32_t>(0xe00002c2) ? 0 : 1);
+    }
+    int status = 0;
+    expect(mode == 0 ? "surface PROT_NONE copyout returns an error without a signal" :
+           mode == 1 ? "surface read-only copyout returns an error without a signal" :
+                       "surface unmapped copyout returns an error without a signal",
+           child > 0 && waitpid(child, &status, 0) == child && status == 0, 1);
+  }
+  iosurface::g_reply.clear();
+  expect("empty surface OOL reply does not touch destination", read_value(1, page), 0);
+  munmap(mem, page * 2);
 }
 
 int main() {
@@ -631,6 +785,10 @@ int main() {
       })},
       {"children", Val::arrOf({})},
   });
+  Val surface = Val::dictOf({
+      {"name", Val("IOSurfaceRoot")}, {"class", Val("IOSurfaceRoot")}, {"id", Val(10)},
+      {"chain", Val::arrOf({Val("IOSurfaceRoot"), Val("IOService")})},
+  });
   Val rootVal = Val::dictOf({
       {"name", Val("Root")},
       {"class", Val("IORegistryEntry")},
@@ -638,7 +796,7 @@ int main() {
       {"id", Val(1)},
       {"planes", Val(3)},
       {"props", Val::dictOf({})},
-      {"children", Val::arrOf({service, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), fb, camera, powerSource, platform, dtRoot})},
+      {"children", Val::arrOf({service, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), fb, camera, powerSource, platform, dtRoot, surface})},
   });
   std::string registry = std::string("\xd3\x00\x00\x00", 4);
   encode(rootVal, true, registry);
@@ -652,6 +810,7 @@ int main() {
 
   shm::init();
   iokit::init();
+  iokit::init_panel_power();
   path::set_root(root);
 
   // The registry loads once per process. Check the camera's class chain on
@@ -680,6 +839,7 @@ int main() {
   expect("threads at once: connections to another's service", g_wrong_connection.load(), 0);
 
   expect("camera without GPU", ask(2860, 0, cameraClass), notFound);
+  test_surface_copyout();
 
   std::string payload;
   // io_registry_entry_get_property_bytes (2812): a bool is "Yes"/"No", as XNU's
@@ -795,6 +955,49 @@ int main() {
   };
 
   const uint32_t c_ids[5] = {1, 0, 9, 0, 0};
+  // Buffer capacity is not an argument limit. Larger inputs still reach the
+  // selector unchanged; output counts keep their historical clamps.
+  auto callWithSizes = [&](bool async, uint32_t count, uint32_t bytes, uint32_t selector,
+                           uint32_t want_bytes, uint32_t want_scalars, std::string* payload) {
+    std::string req;
+    if (async) put32(req, 0);  // no async references
+    put32(req, selector);
+    put32(req, count);
+    for (uint32_t i = 0; i < count; ++i) put64(req, 0x1234000000000000ull + i);
+    put32(req, bytes);
+    req.append(bytes, static_cast<char>(0xa5));
+    while (req.size() & 3) req.push_back(0);
+    put64(req, 0);
+    put64(req, 0);
+    put32(req, want_bytes);
+    put32(req, want_scalars);
+    put64(req, 0);
+    put64(req, 0);
+    return ask(async ? 2866 : 2865, static_cast<uint32_t>(fb_conn), req, payload,
+               mig::Kobj::kIoConnect);
+  };
+  for (bool async : {false, true}) {
+    for (uint32_t n : {0u, 1u, 16u, 17u}) {
+      for (uint32_t bytes : {0u, 1u, 4095u, 4096u, 4097u}) {
+        std::string payload;
+        const int32_t r = callWithSizes(async, n, bytes, 8, 4097, 17, &payload);
+        bool ok = !r && payload.size() == 4 + 4096 + 4 + 16 * 8 + 8;
+        if (ok) {
+          ok = u32At(payload, 0) == 4096 && u32At(payload, 4100) == 16;
+          uint64_t w = 0, h = 0;
+          memcpy(&w, payload.data() + 4104, 8);
+          memcpy(&h, payload.data() + 4112, 8);
+          ok &= w == 1170 && h == 2532;
+          for (size_t i = 4; i < 4100; ++i) ok &= payload[i] == 0;
+          for (size_t i = 4120; i < payload.size(); ++i) ok &= payload[i] == 0;
+        }
+        expect("sync/async buffer boundaries preserve output clamps and zero fill", ok ? 0 : 1, 0);
+      }
+    }
+  }
+  std::string short_swap;
+  expect("wrong-sized SwapEnd keeps historical success with no present",
+         callWithSizes(false, 0, 1, 5, 0, 0, &short_swap), 0);
   const int32_t c_dst1[4] = {100, 200, 128, 128};
   expect("SwapEnd cursor-only (no --panel)", sendSwap(c_ids, c_dst1, 2), 0);
   expect("cursor-only swap skipped present", g_changed_calls, 0);
@@ -986,6 +1189,205 @@ int main() {
     expect("frame info: nothing told once off", report() ? 1 : 0, 0);
     gpu::is_hosted = false;
     commpage::now = 0;
+  }
+
+  // Eventless swaps queued on show_swaps (e.g. macOS WindowServer with active GPU host)
+  // drop superseded older eventless swaps and release their IOSurface holds immediately,
+  // while preserving evented swaps and letting swaps_blank() drop queued eventless frames.
+  {
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+      int child_fail = 0;
+      auto check_child = [&](const char* what, bool ok) {
+        if (!ok) {
+          printf("FAIL %s\n", what);
+          fflush(stdout);
+          ++child_fail;
+        }
+      };
+      g_swap_main_tid = pthread_self();
+      g_swap_track_presents = true;
+      gpu::available = true;
+      g_run_host_threads = true;
+      g_test_mac = true;
+      hostlink::g_changed_hook = [] {
+        std::unique_lock<std::mutex> lock(g_swap_test_lock);
+        if (g_swap_block_on_surface && !g_swap_presented.empty() &&
+            g_swap_presented.back() == g_swap_block_on_surface) {
+          g_swap_block_on_surface = 0;
+          g_swap_blocked = true;
+          g_swap_test_cv.notify_all();
+          g_swap_test_cv.wait(lock, [] { return g_swap_release; });
+        }
+      };
+      auto sendFrame = [&](uint32_t swap_id, uint32_t surf_id, uint32_t signal_port = 0, uint64_t signal_val = 1) {
+        std::string inband(0x2d0, '\0');
+        const uint32_t ids[5] = {swap_id, surf_id, 0, 0, 0};
+        const uint32_t mask = 1;
+        memcpy(&inband[0x98], ids, sizeof ids);
+        memcpy(&inband[0x14c], &mask, sizeof mask);
+        if (signal_port) {
+          memcpy(&inband[0x2bc], &signal_port, sizeof signal_port);
+          memcpy(&inband[0x78], &signal_val, sizeof signal_val);
+        }
+        std::string req;
+        put32(req, 5);  // SwapEnd
+        put32(req, 0);
+        put32(req, static_cast<uint32_t>(inband.size()));
+        req.append(inband);
+        while (req.size() & 3) req.push_back(0);
+        put64(req, 0);
+        put64(req, 0);
+        put32(req, 0);
+        put32(req, 0);
+        put64(req, 0);
+        put64(req, 0);
+        return ask(2865, static_cast<uint32_t>(fb_conn), req, nullptr, mig::Kobj::kIoConnect);
+      };
+      auto sendPower = [&](uint64_t on) {
+        std::string req;
+        put32(req, 12);  // RequestPowerChange
+        put32(req, 1);   // 1 input scalar
+        put64(req, on);
+        put32(req, 0);   // 0 inband bytes
+        put64(req, 0);
+        put64(req, 0);
+        put32(req, 0);
+        put32(req, 0);
+        put64(req, 0);
+        put64(req, 0);
+        return ask(2865, static_cast<uint32_t>(fb_conn), req, nullptr, mig::Kobj::kIoConnect);
+      };
+      auto arm_block = [&](uint32_t surf_id) {
+        std::lock_guard<std::mutex> lock(g_swap_test_lock);
+        g_swap_block_on_surface = surf_id;
+        g_swap_blocked = false;
+        g_swap_release = false;
+      };
+      auto wait_blocked = [&]() {
+        std::unique_lock<std::mutex> lock(g_swap_test_lock);
+        return g_swap_test_cv.wait_for(lock, std::chrono::seconds(2), [] { return g_swap_blocked; });
+      };
+      auto unblock = [&]() {
+        {
+          std::lock_guard<std::mutex> lock(g_swap_test_lock);
+          g_swap_release = true;
+        }
+        g_swap_test_cv.notify_all();
+      };
+      auto wait_front = [&](uint32_t surf_id) {
+        std::unique_lock<std::mutex> lock(g_swap_test_lock);
+        return g_swap_test_cv.wait_for(lock, std::chrono::seconds(2), [&] {
+          return !g_swap_presented.empty() && g_swap_presented.back() == surf_id &&
+                 g_swap_surf_holds[surf_id - kSwapSurfBase].load(std::memory_order_acquire) == 1;
+        });
+      };
+      auto holds_of = [](uint32_t surf_id) {
+        return g_swap_surf_holds[surf_id - kSwapSurfBase].load(std::memory_order_acquire);
+      };
+
+      // A: Burst of eventless swaps while show_swaps is blocked coalesces to the latest frame.
+      arm_block(100);
+      check_child("enqueue first eventless swap", sendFrame(10, 100) == 0);
+      check_child("show_swaps blocked on surface 100", wait_blocked());
+      for (uint32_t s = 101; s <= 110; ++s) check_child("enqueue burst swap", sendFrame(s, s) == 0);
+      bool all_dropped = true;
+      for (uint32_t s = 101; s <= 109; ++s) {
+        if (holds_of(s) != 0) all_dropped = false;
+      }
+      check_child("superseded eventless swaps released holds immediately", all_dropped);
+      check_child("latest queued eventless swap keeps its holds", holds_of(110) == 2);
+      unblock();
+      check_child("latest eventless swap 110 presented after resume", wait_front(110));
+      check_child("previous front surface 100 released", holds_of(100) == 0);
+
+      // B: Evented swap is preserved while subsequent eventless swaps still coalesce.
+      arm_block(111);
+      check_child("enqueue blocker swap 111", sendFrame(111, 111) == 0);
+      check_child("show_swaps blocked on surface 111", wait_blocked());
+      check_child("enqueue evented swap 112", sendFrame(112, 112, 0x3001) == 0);
+      check_child("enqueue eventless swap 113", sendFrame(113, 113) == 0);
+      check_child("enqueue eventless swap 114", sendFrame(114, 114) == 0);
+      check_child("evented swap 112 preserved in queue", holds_of(112) == 1);
+      check_child("superseded eventless swap 113 released immediately", holds_of(113) == 0);
+      check_child("latest eventless swap 114 queued", holds_of(114) == 2);
+      unblock();
+      check_child("eventless swap 114 presented after evented swap 112", wait_front(114));
+
+      // C: swaps_blank() drops a queued eventless swap immediately.
+      arm_block(115);
+      check_child("enqueue blocker swap 115", sendFrame(115, 115) == 0);
+      check_child("show_swaps blocked on surface 115", wait_blocked());
+      check_child("enqueue eventless swap 116", sendFrame(116, 116) == 0);
+      check_child("queued swap 116 held before blank", holds_of(116) == 2);
+      check_child("RequestPowerChange(0) blanks queue", sendPower(0) == 0);
+      check_child("swaps_blank dropped queued eventless swap 116 immediately", holds_of(116) == 0);
+      unblock();
+      check_child("enqueue post-blank swap 117", sendFrame(117, 117) == 0);
+      check_child("post-blank swap 117 presented", wait_front(117));
+
+      // D: An incoming evented swap preserves a preceding queued eventless swap.
+      arm_block(118);
+      check_child("enqueue blocker swap 118", sendFrame(118, 118) == 0);
+      check_child("show_swaps blocked on surface 118", wait_blocked());
+      check_child("enqueue eventless swap 119", sendFrame(119, 119) == 0);
+      check_child("enqueue evented swap 120", sendFrame(120, 120, 0x3001) == 0);
+      check_child("queued eventless swap 119 preserved before evented swap 120", holds_of(119) == 2);
+      check_child("evented swap 120 queued", holds_of(120) == 1);
+      unblock();
+      check_child("evented swap 120 presented after eventless swap 119", wait_front(120));
+
+      // E: Blanking after evented -> queued eventless still delivers the evented swap's release signal.
+      arm_block(121);
+      check_child("enqueue evented swap 121", sendFrame(121, 121, 0x3002, 42) == 0);
+      check_child("show_swaps blocked on evented swap 121", wait_blocked());
+      check_child("enqueue eventless swap 122", sendFrame(122, 122) == 0);
+      check_child("queued eventless swap 122 held before blank", holds_of(122) == 2);
+      check_child("RequestPowerChange(0) blanks queue after evented swap", sendPower(0) == 0);
+      check_child("swaps_blank dropped eventless swap 122", holds_of(122) == 0);
+      unblock();
+      {
+        std::unique_lock<std::mutex> lock(g_swap_test_lock);
+        const bool got_sig = g_swap_test_cv.wait_for(lock, std::chrono::seconds(2), [] {
+          for (const auto& s : g_swap_signaled)
+            if (s.first == 2 && s.second == 42) return true;
+          return false;
+        });
+        check_child("blank signaled earlier evented swap 121 release event", got_sig);
+      }
+
+      // F: Unusable surfaces (missing or invalid layout) must not displace a valid queued frame.
+      arm_block(123);
+      check_child("enqueue blocker swap 123", sendFrame(123, 123) == 0);
+      check_child("show_swaps blocked on surface 123", wait_blocked());
+      check_child("enqueue valid eventless swap 124", sendFrame(124, 124) == 0);
+      check_child("enqueue missing surface swap 999", sendFrame(125, 999) == 0);
+      check_child("enqueue invalid-layout surface swap", sendFrame(126, kInvalidLayoutSurf) == 0);
+      check_child("valid swap 124 preserved behind missing and invalid-layout swaps", holds_of(124) == 2);
+      unblock();
+      check_child("valid swap 124 presented after resume", wait_front(124));
+      {
+        std::unique_lock<std::mutex> lock(g_swap_test_lock);
+        const bool drained = g_swap_test_cv.wait_for(
+            lock, std::chrono::seconds(2), [&] { return holds_of(kInvalidLayoutSurf) == 0; });
+        check_child("invalid-layout swap drained and unheld", drained);
+      }
+      check_child("valid swap 124 stayed front buffer", holds_of(124) == 1);
+
+      const std::vector<uint32_t> want = {100, 110, 111, 112, 114, 115, 117, 118, 119, 120, 121, 123, 124};
+      {
+        std::lock_guard<std::mutex> lock(g_swap_test_lock);
+        check_child("presented exact non-superseded sequence", g_swap_presented == want);
+      }
+      sendPower(1);  // restore shared g_panel_on state
+      _exit(child_fail ? 1 : 0);
+    }
+    int status = 0;
+    expect("eventless swap coalescing and unhold",
+           child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+               WEXITSTATUS(status) == 0,
+           1);
   }
 
   // IOPlatformExpertDevice matching & serial number exposure (libMobileGestalt / AboutSettings).

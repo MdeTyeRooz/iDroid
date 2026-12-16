@@ -26,6 +26,7 @@
 #include <set>
 #include <new>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -35,6 +36,7 @@
 #include "frame_pace.h"
 #include "gpu.h"
 #include "hostlink.h"
+#include "inline_buffer.h"
 #include "iosurface.h"
 #include "ipc.h"
 #include "lock.h"
@@ -45,6 +47,7 @@
 #include "scaler.h"
 #include "shm.h"
 #include "signals.h"
+#include "trap.h"
 #include "vm.h"
 #include "wifi.h"
 
@@ -387,7 +390,7 @@ void xml(std::string& o, const Value& v) {
 // A small XML reader for matching dictionaries.
 class XmlParser {
  public:
-  explicit XmlParser(const std::string& s) : s_(s) {}
+  explicit XmlParser(std::string_view s) : s_(s) {}
   bool parse(Value* v) { skip(); return value(v); }
 
  private:
@@ -397,7 +400,7 @@ class XmlParser {
     if (p_ >= s_.size() || s_[p_] != '<') return false;
     size_t e = s_.find('>', p_);
     if (e == std::string::npos) return false;
-    std::string t = s_.substr(p_ + 1, e - p_ - 1);
+    std::string t(s_.substr(p_ + 1, e - p_ - 1));
     p_ = e + 1;
     *close = !t.empty() && t[0] == '/';
     *empty = !t.empty() && t.back() == '/';
@@ -409,7 +412,7 @@ class XmlParser {
   }
   std::string text() {
     size_t e = s_.find('<', p_);
-    std::string t = s_.substr(p_, e - p_);
+    std::string t(s_.substr(p_, e - p_));
     p_ = e;
     std::string r;
     for (size_t i = 0; i < t.size(); ++i) {
@@ -472,7 +475,7 @@ class XmlParser {
     v->s = t;
     return true;
   }
-  const std::string& s_;
+  std::string_view s_;
   size_t p_ = 0;
 };
 
@@ -1370,12 +1373,18 @@ class Reader {
     p_ += (n + 3) & ~3u;
     return s;
   }
-  std::vector<uint64_t> scalars() {
+  std::span<const uint64_t> scalars(InlineBuffer<uint64_t, 16>& storage) {
     uint32_t n = u32();
-    std::vector<uint64_t> v(n);
-    if (n) memcpy(v.data(), p_, n * 8ull);
+    storage.resize(n);
+    if (n) memcpy(storage.data(), p_, n * 8ull);
     p_ += n * 8ull;
-    return v;
+    return storage.view();
+  }
+  std::string_view inband(InlineBuffer<char, 4096>& storage) {
+    uint32_t n = u32();
+    storage.assign(reinterpret_cast<const char*>(p_), n);
+    p_ += (n + 3) & ~3u;
+    return {storage.data(), n};
   }
 
   bool interest(std::string& type, uint64_t (&refs)[8], bool wide) {
@@ -1399,7 +1408,7 @@ class Reader {
   const uint8_t* end_;
 };
 
-bool parse_matching(const std::string& s, Value* m) {
+bool parse_matching(std::string_view s, Value* m) {
   if (!s.empty() && (static_cast<uint8_t>(s[0]) == 0xd3 || static_cast<uint8_t>(s[0]) == 0xd4))
     return BinParser(reinterpret_cast<const uint8_t*>(s.data()), s.size()).parse(m);
   return XmlParser(s).parse(m);
@@ -1768,6 +1777,19 @@ struct Swap {
 // How long a swap waits for its picture before it is shown as it is.
 constexpr uint32_t kSwapWaitMs = 1000;
 
+bool valid_picture_layout(const iosurface::Props& lay) {
+  const uint32_t w = static_cast<uint32_t>(lay.width), h = static_cast<uint32_t>(lay.height);
+  const bool rgba16f = lay.pixel_format == 0x52476841 && lay.bytes_per_element == 8;  // RGhA
+  const uint64_t bpp = rgba16f ? 8 : 4;
+  const uint64_t row_bytes = uint64_t{w} * bpp;
+  uint64_t tail_rows = 0;
+  return w && h && w <= 8192 && h <= 8192 && (rgba16f || lay.bytes_per_element == 4) &&
+         lay.plane_count == 0 && lay.offset == 0 && lay.element_width == 1 && lay.element_height == 1 &&
+         lay.bytes_per_row >= row_bytes &&
+         !__builtin_mul_overflow(uint64_t{h - 1}, lay.bytes_per_row, &tail_rows) &&
+         tail_rows <= lay.alloc_size && row_bytes <= lay.alloc_size - tail_rows;
+}
+
 // Hold a new front buffer before sending it to the host, but publish its pixels to
 // the panel link only after the GPU wait. Never hold g_front.lock across the wait.
 bool prepare_picture(uint32_t swap_id, uint32_t surface_id, hostlink::Picture* picture) {
@@ -1779,16 +1801,7 @@ bool prepare_picture(uint32_t swap_id, uint32_t surface_id, hostlink::Picture* p
   }
   uint32_t w = static_cast<uint32_t>(lay.width), h = static_cast<uint32_t>(lay.height);
   const bool rgba16f = lay.pixel_format == 0x52476841 && lay.bytes_per_element == 8;  // RGhA
-  const uint64_t bpp = rgba16f ? 8 : 4;
-  const uint64_t row_bytes = uint64_t{w} * bpp;
-  uint64_t tail_rows = 0;
-  const bool valid_layout =
-      w && h && w <= 8192 && h <= 8192 && (rgba16f || lay.bytes_per_element == 4) &&
-      lay.plane_count == 0 && lay.offset == 0 && lay.element_width == 1 && lay.element_height == 1 &&
-      lay.bytes_per_row >= row_bytes &&
-      !__builtin_mul_overflow(uint64_t{h - 1}, lay.bytes_per_row, &tail_rows) &&
-      tail_rows <= lay.alloc_size && row_bytes <= lay.alloc_size - tail_rows;
-  if (!valid_layout) {
+  if (!valid_picture_layout(lay)) {
     ILOG(kMissing,
          "framebuffer: swap %u surface %u invalid layout (%ux%u, bpe=%u, stride=%llu, planes=%u, elem=%ux%u, alloc=%llu)",
          swap_id, surface_id, w, h, lay.bytes_per_element,
@@ -2039,8 +2052,11 @@ void* show_swaps(void*) {
       g_swaps.pop_front();
     }
     if (swap.blank) {
-      // The GPU's host shows the surface no longer, so the compositor may let go of it.
+      // The GPU's host shows the surface no longer, so the compositor may let go of it
+      // and any pending release signals from the previous swap can fire immediately.
       if (g_front_on_host.exchange(false)) gpu::present_surface(0);
+      for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
+      shown.clear();
       continue;
     }
     const bool trace_frames = log_on(Log::kFrames);
@@ -2101,14 +2117,39 @@ void* show_swaps(void*) {
   return nullptr;
 }
 
-// The panel is turned off: after the swaps given so far, it shows no surface.
+bool is_eventless_swap(const Swap& swap) {
+  return !swap.blank && swap.waits.empty() && swap.signals.empty();
+}
+
+void release_swaps(std::vector<Swap>& swaps) {
+  for (Swap& s : swaps) {
+    if (s.held) iosurface::unhold(s.surface);
+  }
+  // Clearing also drops each SwapLayer::held custom deleter (iosurface::unhold).
+  swaps.clear();
+}
+
+// The panel is turned off: queued eventless swaps are dropped (nothing would see them),
+// evented ones still run, then it shows no surface.
 void swaps_blank() {
-  std::lock_guard<std::mutex> hold(g_swaps_lock);
-  if (g_swaps_pid != getpid()) return;  // no swap of this process went to the GPU's host
-  Swap blank;
-  blank.blank = true;
-  g_swaps.push_back(std::move(blank));
-  g_swaps_changed.notify_one();
+  std::vector<Swap> dropped;
+  bool pushed = false;
+  {
+    std::lock_guard<std::mutex> hold(g_swaps_lock);
+    if (g_swaps_pid != getpid()) return;  // no swap of this process went to the GPU's host
+    while (!g_swaps.empty() && is_eventless_swap(g_swaps.back())) {
+      dropped.push_back(std::move(g_swaps.back()));
+      g_swaps.pop_back();
+    }
+    if (g_swaps.empty() || !g_swaps.back().blank) {
+      Swap blank;
+      blank.blank = true;
+      g_swaps.push_back(std::move(blank));
+      pushed = true;
+    }
+  }
+  if (pushed) g_swaps_changed.notify_one();
+  release_swaps(dropped);
 }
 
 // The event a port of the caller's names in a swap's state: 0 where it is none of the GPU's.
@@ -2143,18 +2184,45 @@ void swap_end(Swap swap) {
     pthread_detach(thread);
     g_swaps_pid = getpid();
   }
-  // A layer's reference moves with the swap and outlives presentation. Only pin the
-  // surface again for a short state without layers or if its layer hold failed.
-  if (swap.surface && swap.waits.empty() && swap.signals.empty() &&
-      std::none_of(swap.layers.begin(), swap.layers.end(),
-                   [&](const SwapLayer& l) { return l.surface == swap.surface && l.held; })) {
-    iosurface::Props lay;
-    void* base = nullptr;
-    swap.held = iosurface::hold(swap.surface, &lay, &base);
+  bool presentable_surface = false;
+  if (swap.surface && is_eventless_swap(swap)) {
+    // A layer's reference moves with the swap and outlives presentation. Only pin the
+    // surface again for a short state without layers or if its layer hold failed.
+    const bool held_by_layer = std::any_of(swap.layers.begin(), swap.layers.end(),
+        [&](const SwapLayer& l) { return l.surface == swap.surface && l.held; });
+    if (!held_by_layer) {
+      iosurface::Props lay;
+      void* base = nullptr;
+      swap.held = iosurface::hold(swap.surface, &lay, &base);
+      presentable_surface = swap.held && valid_picture_layout(lay);
+    } else if (!Composer::composes(swap)) {
+      iosurface::Props lay;
+      void* base = nullptr;
+      if (iosurface::hold(swap.surface, &lay, &base)) {
+        presentable_surface = valid_picture_layout(lay);
+        iosurface::unhold(swap.surface);
+      }
+    }
   }
   swap.queued_ns = frames_now_ns();
+  // Eventless swaps return immediately from SwapEnd; drop superseded older ones
+  // so hidden-display pacing cannot build a backlog or replay stale frames on resume.
+  // Only coalesce when the incoming swap is also eventless so an evented swap's
+  // waits cannot overtake an earlier swap that was about to release previous signals,
+  // and only displace a queued frame with a valid presentable replacement.
+  std::vector<Swap> dropped;
+  if (is_eventless_swap(swap)) {
+    const bool replaces_frame = presentable_surface || Composer::composes(swap);
+    while (!g_swaps.empty() && is_eventless_swap(g_swaps.back()) &&
+           (replaces_frame || (!g_swaps.back().surface && !Composer::composes(g_swaps.back())))) {
+      dropped.push_back(std::move(g_swaps.back()));
+      g_swaps.pop_back();
+    }
+  }
   g_swaps.push_back(std::move(swap));
+  hold.unlock();
   g_swaps_changed.notify_all();
+  release_swaps(dropped);
 }
 
 }  // namespace
@@ -2163,7 +2231,7 @@ uint64_t g_cursor_hash = 0;
 uint32_t g_cursor_hash_w = 0;
 uint32_t g_cursor_hash_h = 0;
 
-void update_cursor_layer(const std::string& inband, uint32_t sid) {
+void update_cursor_layer(std::string_view inband, uint32_t sid) {
   const uint32_t panel_w = static_cast<uint32_t>(kPanelWidth);
   const uint32_t panel_h = static_cast<uint32_t>(kPanelHeight);
   int32_t dst[4] = {};
@@ -3198,8 +3266,8 @@ void* deliver_buttons(void*) {
   }
 }
 
-int32_t button_method(Connection& cn, uint32_t selector, const std::vector<uint64_t>& scalars,
-                      const std::string& input) {
+int32_t button_method(Connection& cn, uint32_t selector, std::span<const uint64_t> scalars,
+                      std::string_view input) {
   switch (selector) {
     case 0: {  // Create: consumer control, one Menu bit followed by seven padding bits.
       constexpr uint8_t descriptor[] = {
@@ -3239,7 +3307,7 @@ uint64_t num_of(const Value& d, const char* key) {
   return v && v->t == Value::kNumber ? v->integer() : 0;
 }
 
-bool surface_props(const std::string& ser, iosurface::Props* p) {
+bool surface_props(std::string_view ser, iosurface::Props* p) {
   Value d;
   if (!parse_matching(ser, &d) || d.t != Value::kDict) return false;
   *p = {};
@@ -3823,11 +3891,15 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         for (uint32_t k = 0; k < nref && k < 8; ++k) rd.u64();
       }
       uint32_t selector = rd.u32();
-      std::vector<uint64_t> scalars = rd.scalars();
-      std::string inband = rd.inband();
+      InlineBuffer<uint64_t, 16> scalar_storage;
+      InlineBuffer<char, 4096> input_storage;
+      const auto scalars = rd.scalars(scalar_storage);
+      std::string_view inband = rd.inband(input_storage);
       uint64_t ool_in = rd.u64(), ool_in_size = rd.u64();
-      if (ool_in && ool_in_size && ool_in_size <= (64u << 20))
-        inband.assign(reinterpret_cast<const char*>(ool_in), ool_in_size);
+      if (ool_in && ool_in_size && ool_in_size <= (64u << 20)) {
+        input_storage.assign(reinterpret_cast<const char*>(ool_in), ool_in_size);
+        inband = {input_storage.data(), input_storage.size()};
+      }
       uint32_t inband_out = rd.u32(), scalar_out = rd.u32();
       // A struct output of more than 4096 bytes is written at ool_output, in the caller.
       uint64_t ool_addr = rd.u64();
@@ -3845,8 +3917,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       };
       if (event_port) {
         if (scalar_out > 16) scalar_out = 16;
-        std::vector<uint64_t> oscal(scalar_out);
-        int32_t r = gpu::event_method(rq.kobj_data & ~gpu::kEventPortTag, selector, scalars, oscal);
+        uint64_t oscal[16] = {};
+        int32_t r = gpu::event_method_view(rq.kobj_data & ~gpu::kEventPortTag, selector, scalars,
+                                          {oscal, scalar_out});
         if (r) {
           ILOG(kMissing, "GPU event port %llu method %u -> %#x",
                (unsigned long long)(rq.kobj_data & ~gpu::kEventPortTag), selector, r);
@@ -3874,8 +3947,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       }
       if (inband_out > 4096) inband_out = 4096;
       if (scalar_out > 16) scalar_out = 16;
-      std::vector<uint8_t> obytes(inband_out);
-      std::vector<uint64_t> oscal(scalar_out);
+      InlineBuffer<uint8_t, 4096> obytes;
+      obytes.resize(inband_out);
+      uint64_t oscal[16] = {};
       if (cls == "IOHIDResource") {
         out.ret = async ? kIOReturnUnsupported : button_method(*conn, selector, scalars, inband);
         if (out.ret) return true;
@@ -3902,8 +3976,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         }
       } else if (conforms(g_nodes[cn.node], gpu::kServiceClass)) {
         std::vector<uint8_t> so;
-        int32_t r = gpu::method(cn.type, selector, scalars, inband, ool_addr && ool_out ? ool_out : inband_out,
-                                oscal, so);
+        int32_t r = gpu::method_view(cn.type, selector, scalars, inband, ool_addr && ool_out ? ool_out : inband_out,
+                                     {oscal, scalar_out}, so);
         if (r) {
           ILOG(kMissing, "GPU client %#x method %u -> %#x", cn.type, selector, r);
           out.ret = r;
@@ -3918,7 +3992,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           ool_written = so.size();
           inband_out = 0;
         } else {
-          obytes = so;
+          obytes.assign(so.data(), so.size());
           inband_out = static_cast<uint32_t>(so.size());
         }
       } else if (cls == "AppleM2ScalerCSCDriver" && !async) {
@@ -3966,7 +4040,8 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         bool have = selector == 0 && surface_props(inband, &props);
         if (selector == 0 && !have) { out.ret = kIOReturnBadArgument; return true; }
         std::vector<uint8_t> so;
-        int32_t r = iosurface::method(selector, scalars, inband, have ? &props : nullptr, oscal, so);
+        int32_t r = iosurface::method_view(selector, scalars, inband, have ? &props : nullptr,
+                                           {oscal, scalar_out}, so);
         if (r) {
           if (!frame_call) ILOG(kMissing, "IOSurface method %u -> %#x", selector, r);
           out.ret = r;
@@ -3977,12 +4052,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             out.ret = kIOReturnNoSpace;
             return true;
           }
-          if (!so.empty()) {
-            if (!vm::range_in_guest(ool_addr, so.size())) {
-              out.ret = kIOReturnBadArgument;
-              return true;
-            }
-            memcpy(reinterpret_cast<void*>(ool_addr), so.data(), so.size());
+          if (!so.empty() && !trap::copy_out(ool_addr, so.data(), so.size())) {
+            out.ret = kIOReturnBadArgument;
+            return true;
           }
           ool_written = so.size();
           inband_out = 0;
@@ -3993,7 +4065,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           }
           if (so.size() > inband_out) so.resize(inband_out);
           if (!so.empty() || selector == 0 || selector == 4 || selector == 13 || selector == 34) {
-            obytes = so;
+            obytes.assign(so.data(), so.size());
             inband_out = static_cast<uint32_t>(so.size());
           }
         }
@@ -4198,7 +4270,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           return true;
         }
         inband_out = static_cast<uint32_t>(inband.size() - 8);
-        obytes.assign(inband.begin() + 8, inband.end());
+        obytes.assign(reinterpret_cast<const uint8_t*>(inband.data() + 8), inband.size() - 8);
       } else if (cls == "AppleKeyStore" && selector == 17) {
         // aks_get_device_state(handle) returns a DER SET of key/value SEQUENCEs.
         // MobileKeyBag reads the integer "sls" as the device lock state. On a device

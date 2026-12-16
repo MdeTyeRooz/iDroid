@@ -54,3 +54,4 @@ Runtime-honour-scissor-bounds-for-final-scratch-disc.patch
 Runtime-cache-heap_image_requirements-per-TextureDes.patch
 Runtime-skip-duplicate-pass-start-ALL_COMMANDS-barri.patch
 Runtime-fragment-scoped-PassHomeBarriers-with-full-s.patch
+Runtime-omit-memoryless-stores-on-dynamic-rendering-.patch

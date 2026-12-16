@@ -2,6 +2,8 @@
 
 package dev.idroid.panel;
 
+import android.os.Process;
+
 import java.io.DataInputStream;
 import java.io.File;
 import java.io.IOException;
@@ -44,7 +46,7 @@ final class PanelLink {
     static final int PAGE_KEYBOARD = 0x07, PAGE_CONSUMER = 0x0C;
     static final int USAGE_RETURN = 0x28;  // Keyboard Return (Enter)
     /** HID consumer page usages of the phone's buttons. */
-    static final int USAGE_POWER = 0x30, USAGE_VOLUME_UP = 0xE9, USAGE_VOLUME_DOWN = 0xEA;
+    static final int USAGE_POWER = VolumeKeys.POWER;
     /** A watch's Digital Crown, pressed (a phone's Home button). */
     static final int USAGE_HOME = 0x40;
     // Media keys of the consumer page (HID Usage Tables, 15).
@@ -73,8 +75,12 @@ final class PanelLink {
     private File path;
     private volatile HostSocket socket;
     private boolean firstTouch;
-    private volatile boolean ringer = true;  // the ring/silent switch: at ring (ringer())
-    private volatile boolean ringerSet;      // true once ringer() has recorded the phone's mode
+    // The phone has one ring/silent switch. Keep its position process-wide, not per link:
+    // Android can change it while the panel is being connected or is swiped away, with no
+    // live link to receive it. Recording it here means the next connect handshake cannot
+    // replay a stale default over the guest's current position.
+    private static volatile boolean ringer = true;  // at ring, until the phone says otherwise
+    private static volatile boolean ringerSet;
     private Thread reader, writer;
 
     PanelLink(Listener listener, android.content.Context context) {
@@ -108,6 +114,12 @@ final class PanelLink {
     /** True once the activity has retired this link, not on a temporary disconnect. */
     boolean stopped() {
         return !running;
+    }
+
+    /** Whether this link currently has a socket to the guest. False in the background, where
+     *  onStop closed it and left an unstarted link: input sent then would just be dropped. */
+    boolean connected() {
+        return running && socket != null;
     }
 
     void stop() {
@@ -214,23 +226,74 @@ final class PanelLink {
     }
 
     // One outbox entry: a reconnect or batch boundary must not split the two key records.
-    void tapReturn() {
+    void keyPair(int page, int first, boolean firstDown, int second, boolean secondDown) {
         ByteBuffer pair = ByteBuffer.allocate(40).order(ByteOrder.LITTLE_ENDIAN);
-        pair.putInt(KEY).putInt(PAGE_KEYBOARD).putInt(USAGE_RETURN).putInt(1).putInt(0);
-        pair.putInt(KEY).putInt(PAGE_KEYBOARD).putInt(USAGE_RETURN).putInt(0).putInt(0);
+        pair.putInt(KEY).putInt(page).putInt(first).putInt(firstDown ? 1 : 0).putInt(0);
+        pair.putInt(KEY).putInt(page).putInt(second).putInt(secondDown ? 1 : 0).putInt(0);
         send(pair);
     }
 
-    /** The ring/silent switch's position: at ring, or at silent. Each new server is told it. */
-    void ringer(boolean ring) {
-        if (ringerSet && ringer == ring) return;
+    void tapReturn() {
+        keyPair(PAGE_KEYBOARD, USAGE_RETURN, true, USAGE_RETURN, false);
+    }
+
+    /**
+     * Records the phone's ring/silent position for the whole process, even with no panel
+     * link connected. Every new server is told the remembered value in its connect
+     * handshake, so a change made during setup or while swiped away cannot be replayed as
+     * the stale default when the link comes back.
+     */
+    static void rememberRinger(boolean ring) {
         ringer = ring;
         ringerSet = true;
-        sendRinger();
+    }
+
+    /** Records the position and sends it on this live link (a no-op without a socket). */
+    void ringer(boolean ring) {
+        boolean changed = !ringerSet || ringer != ring;
+        rememberRinger(ring);
+        if (changed && connected()) sendRinger();
+    }
+
+    /**
+     * Android's ring/silent change, delivered for the whole guest session. The position is
+     * remembered even while the panel is down; a short control-only connection carries it
+     * to a guest still running in the background, without opening a display stream.
+     */
+    static void ringerChanged(android.content.Context app, boolean ring) {
+        rememberRinger(ring);
+        android.util.Log.i("iDroidRinger", "ringerChanged ring=" + ring + " cached for handshake");
+        sendRingerToGuest(app, ring);
     }
 
     private void sendRinger() {  // the telephony page's Ringer key, down at ring
         send(packet(KEY).putInt(0x0B).putInt(0x2E).putInt(ringer ? 1 : 0).putInt(0));
+    }
+
+    /**
+     * Carries the phone's ring/silent switch to a guest that keeps running in the background,
+     * where onStop has closed this panel link and left an unstarted one. A short-lived,
+     * control-only connection to the same panel socket sends the telephony ringer key and asks
+     * for no display frames. The guest holds the switch as global state (g_ringer_on) and
+     * ignores a repeat of the current position (#1103), so the change sticks after this
+     * connection closes. No display stream is kept active by it.
+     */
+    static void sendRingerToGuest(android.content.Context c, boolean ring) {
+        File path = socketPath(c);
+        if (!path.exists()) return;  // no guest listening (off, or switching devices)
+        new Thread(() -> {
+            try (HostSocket s = HostSocket.connect(path)) {
+                OutputStream out = s.getOutputStream();
+                out.write(packet(NO_PICTURES).putInt(1).putInt(0).putInt(0).putInt(0).array());
+                out.write(packet(KEY).putInt(0x0B).putInt(0x2E).putInt(ring ? 1 : 0).putInt(0).array());
+                out.flush();
+                android.util.Log.i("iDroidRinger", "control frame delivered to guest: ring=" + ring
+                        + " (NO_PICTURES + Ringer key, no display stream)");
+            } catch (IOException ignored) {
+                android.util.Log.w("iDroidRinger", "control connect failed: " + ignored);
+                // The guest went away between the check and the connect; the next change retries.
+            }
+        }, "ringer-control").start();
     }
 
     /** A wheel's turn (a watch's Digital Crown), in a scroll event's units. */
@@ -382,6 +445,10 @@ final class PanelLink {
     }
 
     private void writeLoop() {
+        try {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY);
+        } catch (SecurityException | IllegalArgumentException ignored) {
+        }
         byte[] batch = new byte[1024];
         while (true) {
             int len;

@@ -397,6 +397,20 @@ public final class SettingsActivity extends Activity {
                         button.post(this::render);  // refresh the explanation (not inside the switch's own callback)
                     });
         }
+        if (current == Device.PHONE) {
+            android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
+            boolean on = prefs.getBoolean(MainActivity.AUDIO_EFFECTS, false);
+            ui.switchRow(g, getString(R.string.settings_audio_effects),
+                    getString(on ? R.string.settings_audio_effects_on
+                            : R.string.settings_audio_effects_off), on,
+                    (button, checked) -> {
+                        prefs.edit().putBoolean(MainActivity.AUDIO_EFFECTS, checked).apply();
+                        // Apply to the currently playing guest too, not just the next boot:
+                        // rebuild the live AudioTrack with the new routing.
+                        AudioLink.reapplyEffects(getApplicationContext());
+                        button.post(this::render);
+                    });
+        }
         if (current == Device.WATCH) {
             // On a wrist by default: a watch on its charger shows Nightstand mode when left alone.
             boolean on = BatteryLink.watchOnCharger(this);
@@ -427,6 +441,21 @@ public final class SettingsActivity extends Activity {
                     getString(R.string.phone_pixel_perfect_detail),
                     prefs.getBoolean(PhoneDisplay.PIXEL_PERFECT, false),
                     (button, checked) -> prefs.edit().putBoolean(PhoneDisplay.PIXEL_PERFECT, checked).apply());
+            android.content.SharedPreferences islandPrefs = getSharedPreferences("panel", MODE_PRIVATE);
+            String cutoutLabel = getString(R.string.settings_island);
+            String[] cutouts = {getString(R.string.settings_island_off), getString(R.string.settings_island_island),
+                    getString(R.string.settings_island_notch)};
+            String[] cutoutStyles = {"off", "island", "notch"};
+            int cutoutNow = PanelView.cutoutStyle(islandPrefs);
+            LinearLayout cutoutGroup = group(null);
+            row(cutoutGroup, cutoutLabel, cutouts[cutoutNow], v -> {
+                ui.choose(cutoutLabel, cutouts, cutoutNow, which -> {
+                    if (which == cutoutNow) return;
+                    islandPrefs.edit().putString(PanelView.NOTCH_STYLE, cutoutStyles[which]).apply();
+                    render();
+                });
+            });
+            ui.footer(cutoutGroup, getString(R.string.settings_island_note));
         }
         g = group(getString(R.string.panel_brightness));
         android.widget.SeekBar brightness = new android.widget.SeekBar(this);

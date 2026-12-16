@@ -160,6 +160,10 @@ namespace darwin { int err(int e) { return e; } }
 namespace proc {
 int32_t self_pid() { return 1; }
 bool event_state(int32_t, uint32_t*, uint32_t*, bool*, int32_t*) { return false; }
+void post_signal(int32_t, int) {}
+uint32_t signal_posts(int32_t, int) { return 0; }
+void set_signal_watched(bool) {}
+uint32_t watch_signal(int32_t) { return 0; }
 }
 namespace threads {
 void workloop_request(uint64_t, int32_t) {}
