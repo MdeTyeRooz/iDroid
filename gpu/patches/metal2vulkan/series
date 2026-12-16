@@ -53,3 +53,4 @@ Runtime-raster-order-blend-flag-only-on-input-readin.patch
 Runtime-defer-Mali-own_inputs-with-ATTACHMENT_OPTIMA.patch
 Runtime-use-8x8-compute-workgroups-for-image-only-ke.patch
 Runtime-fragment-scoped-PassHomeBarriers-with-full-s.patch
+Lower-threadgroup-global-addresses-on-phi-edges.patch
