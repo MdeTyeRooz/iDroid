@@ -168,6 +168,7 @@ final class Gpu {
             // Inspect the previous boot's log before clearing it (preferTurnip).
             List<Attempt> order = attempts(c, home, device);
             log.delete();
+            boolean timedOut = false;
             for (Attempt a : order) {
                 // The frames go to this app's window through the relay the package carries for a
                 // host of another user (the development boot's): for this one it only connects.
@@ -197,11 +198,19 @@ final class Gpu {
                 // It listens once it has its device: a moment where there is one.
                 if (listens(p, log, from, SOCKET)) {
                     Log.i(TAG, "the GPU's host is up (" + a.name() + ", " + a.probe + ")");
-                    remember(c, home, a.driver);
+                    remember(c, home, a, !timedOut);
+                    synchronized (Kernel.class) {
+                        activeFull = 0;
+                    }
+                    // A new full-GPU rung is a trial: the next boot reads this file to
+                    // tell whether its Home Screen ever came up.
+                    if (device == Device.PHONE && a.probe == Probe.YES && a.small)
+                        fullTry(c, home, a.full ? 2 : 1);
                     if (device == Device.PHONE || device == Device.PAD) {
                         try {
                             File root = new File(home, "root");
-                            if (device == Device.PHONE && (a.probe == Probe.SERVICES || a.probe == Probe.APPS))
+                            if (device == Device.PHONE
+                                    && (a.small || a.probe == Probe.SERVICES || a.probe == Probe.APPS))
                                 PosterCache.refresh(root);
                             else PosterCache.refreshEmpty(root);
                         } catch (IOException e) {
@@ -210,10 +219,11 @@ final class Gpu {
                     }
                     if (a.probe == Probe.SERVICES)
                         return serviceOptions(home, true, device == Device.PHONE && enableCamera);
-                    List<String> o = options(c, home, a.small, enableCamera);
+                    List<String> o = options(c, home, a.small, enableCamera, a.full);
                     if (a.probe == Probe.APPS) Collections.addAll(o, "--gpu-not", "backboardd");
                     return o;
                 }
+                if (p.isAlive()) timedOut = true;
                 boolean ended = end(p);
                 Log.w(TAG, "the GPU's host did not start with " + a.name());
                 // One that has not ended may still hold the socket: no other is tried.
@@ -274,15 +284,17 @@ final class Gpu {
         new File(dir, "tmp").mkdirs();
         log.delete();
         try {
+            boolean timedOut = false;
             for (Attempt a : attempts(c, home, Device.current(c))) {
                 List<String> cmd = a.command(c, host);
                 Collections.addAll(cmd, "-v", SOCKET + "-probe");
                 long from = log.length();
                 Process p = launch(cmd, dir, log, a.small);
                 boolean up = listens(p, log, from, SOCKET + "-probe");
+                if (!up && p.isAlive()) timedOut = true;
                 boolean ended = end(p);
                 if (up) {
-                    remember(c, home, a.driver);
+                    remember(c, home, a, !timedOut);
                     return a.probe;
                 }
                 if (!ended) break;
@@ -299,12 +311,26 @@ final class Gpu {
         final Driver driver;
         final boolean small, adapt;
         final Probe probe;
+        /**
+         * Everything the guest draws on the GPU: the compositor (no {@code --gpu-not
+         * backboardd}) and SwiftUI's RenderBox (no {@code RB_DISABLE_GPU}). False keeps
+         * RenderBox on the CPU: its shaders read the attachment they draw into
+         * (framebuffer fetch), which the runtime answers through a copy of the image
+         * where the device has no {@code VK_EXT_attachment_feedback_loop_layout}
+         * (gpu/host: scripts/boot-gpu.sh says why each switch is what it is).
+         */
+        final boolean full;
 
         Attempt(Driver driver, boolean small, boolean adapt, Probe probe) {
+            this(driver, small, adapt, probe, false);
+        }
+
+        Attempt(Driver driver, boolean small, boolean adapt, Probe probe, boolean full) {
             this.driver = driver;
             this.small = small;
             this.adapt = adapt;
             this.probe = probe;
+            this.full = full;
         }
 
         List<String> command(Context c, File host) {
@@ -316,33 +342,136 @@ final class Gpu {
         }
 
         String name() {
-            return driver.label + (adapt ? " through the 1.3 adapter" : "");
+            return driver.label + (full ? ", everything on GPU" : "")
+                    + (adapt ? " through the 1.3 adapter" : "");
+        }
+
+        String mode() {
+            return adapt ? "adapt" : small ? "small" : "";
         }
     }
 
     private static List<Attempt> attempts(Context c, File home, Device device) {
         boolean shim = new File(c.getApplicationInfo().nativeLibraryDir, SHIM).isFile();
         boolean appsOnly = device != Device.MAC && new File(home, "gpu-apps-only").exists();
-        return attempts(device, drivers(c, home), shim, appsOnly, cpuAllowed(c, home));
+        List<Attempt> order = attempts(device, drivers(c, home), shim, appsOnly,
+                fullFailed(c, home), cpuAllowed(c, home));
+        if (home != null)
+            promoteRemembered(order, Kernel.lines(new File(home, DRIVER)), stamp(c));
+        return order;
+    }
+
+    static void promoteRemembered(List<Attempt> order, List<String> record, String currentStamp) {
+        if (order.isEmpty() || record.size() < 3 || !currentStamp.equals(record.get(1))) return;
+        String savedDriver = record.get(0), savedMode = record.get(2);
+        if (savedMode.isEmpty() || !order.get(0).driver.id.equals(savedDriver)) return;
+        for (int i = 1; i < order.size(); i++) {
+            Attempt a = order.get(i);
+            if (a.driver.id.equals(savedDriver) && a.mode().equals(savedMode)) {
+                order.remove(i);
+                order.add(0, a);
+                return;
+            }
+        }
+    }
+
+    /**
+     * The trial of a new full-GPU rung: `gpu-full-try` holds the level (2 = everything on
+     * GPU, 1 = the compositor on the GPU) the running boot chose, stamped. HomeReady
+     * deletes it where its Home Screen comes up. A boot that ends without one leaves it,
+     * and the next boot's fullFailed() reads it as a failure and lowers `gpu-full-failed`,
+     * the level above which nothing is tried again until the package or the system changes
+     * (a new stamp) or the files are deleted. Two files: a rung that lands does not lift
+     * the ban of a higher rung that did not.
+     */
+    private static final String FULL_TRY = "gpu-full-try";
+    private static final String FULL_FAILED = "gpu-full-failed";
+
+    static void fullTry(Context c, File home, int level) {
+        String record = level + "\n" + stamp(c) + "\n";
+        try (OutputStream out = new FileOutputStream(new File(home, FULL_TRY))) {
+            out.write(record.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            Log.w(TAG, "cannot record the full-GPU trial", e);
+        }
+        synchronized (Kernel.class) {
+            activeFull = level;
+        }
+    }
+
+    /** The Home Screen of a full-GPU trial is up: the rung it tried is good. */
+    static void fullLanded(File home) {
+        synchronized (Kernel.class) {
+            if (activeFull == 0) return;
+            activeFull = 0;
+        }
+        new File(home, FULL_TRY).delete();
+    }
+
+    private static int activeFull; // guarded by Kernel.class: the level this boot tried
+
+    /** The level above which no full-GPU rung is tried, or 0 where every rung may be. */
+    static int fullFailed(Context c, File home) {
+        int banned = level(new File(home, FULL_FAILED), c);
+        File trying = new File(home, FULL_TRY);
+        int missed = level(trying, c);
+        trying.delete();
+        if (missed == 0) return banned;
+        if (banned == 0 || missed < banned) {
+            String record = missed + "\n" + stamp(c) + "\n";
+            try (OutputStream out = new FileOutputStream(new File(home, FULL_FAILED))) {
+                out.write(record.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            } catch (IOException e) {
+                Log.w(TAG, "cannot record the full-GPU failure", e);
+            }
+            return missed;
+        }
+        return banned;
+    }
+
+    /** A record's level where it is this package and system's, else 0. */
+    private static int level(File record, Context c) {
+        List<String> saved = Kernel.lines(record);
+        if (saved.size() < 2 || !stamp(c).equals(saved.get(1))) return 0;
+        try {
+            return Integer.parseInt(saved.get(0).trim());
+        } catch (NumberFormatException ignored) {
+            return 0;
+        }
     }
 
     /** Without the attempts that leave iOS drawn on the CPU (a host for the wallpapers alone), unless allowed. */
-    static List<Attempt> attempts(Device device, List<Driver> drivers, boolean shim, boolean appsOnly, boolean cpu) {
-        List<Attempt> order = attempts(device, drivers, shim, appsOnly);
+    static List<Attempt> attempts(Device device, List<Driver> drivers, boolean shim,
+            boolean appsOnly, int fullFailed, boolean cpu) {
+        List<Attempt> order = attempts(device, drivers, shim, appsOnly, fullFailed);
         if (!cpu) order.removeIf(a -> a.probe.cpuRendering());
         return order;
     }
 
-    static List<Attempt> attempts(Device device, List<Driver> drivers, boolean shim, boolean appsOnly) {
+    static List<Attempt> attempts(Device device, List<Driver> drivers, boolean shim,
+            boolean appsOnly, int fullFailed) {
         List<Attempt> order = new ArrayList<>();
         for (Driver driver : drivers) {
             Probe mode = driver == Driver.PANVK ? Probe.EXPERIMENTAL : Probe.YES;
             order.add(new Attempt(driver, false, false, appsOnly ? Probe.APPS : mode));
         }
-        // Try the system driver with the adapter before settling for a services-only
-        // phone boot. The small floor cannot promise the iOS compositor's blends.
-        if (shim && device == Device.PHONE)
-            order.add(new Attempt(Driver.SYSTEM, true, true, Probe.APPS));
+        // The small floor once could not promise the iOS compositor's blends, so a phone
+        // kept the compositor on the CPU (Probe.APPS). The blends now have shader fallbacks
+        // at the small floor, so a phone tries the compositor on the GPU with RenderBox kept
+        // on the CPU (`RB_DISABLE_GPU=1`) before the settled apps-on-GPU boot. Keeping
+        // RenderBox on the CPU avoids its 40+ unsupported pipeline refusals and transparent
+        // icon flatten faults on small-floor GPUs while keeping 100% of CoreAnimation
+        // compositing, blurs, backdrops, wallpapers, and Metal apps on the GPU.
+        // Each new rung is tried once per package and system (gpu-full-try): one that boots
+        // without its Home Screen lands is not tried again (`fullFailed == 1` skips Probe.YES).
+        // A phone tries the adapterless attempts before the adapter (gpu/host/vulkan_adapt.h:
+        // it is for drivers below Vulkan 1.3), both before settling for a services-only boot.
+        if (device == Device.PHONE) {
+            if (fullFailed == 0 || 1 < fullFailed)
+                order.add(new Attempt(Driver.SYSTEM, true, false, Probe.YES));
+            order.add(new Attempt(Driver.SYSTEM, true, false, Probe.APPS));
+            if (shim) order.add(new Attempt(Driver.SYSTEM, true, true, Probe.APPS));
+        }
         for (Driver driver : drivers) {
             if (device == Device.WATCH)
                 order.add(new Attempt(driver, true, false, Probe.APPS));
@@ -393,7 +522,7 @@ final class Gpu {
             available.add(0, Driver.TURNIP);
         } else if (home != null) {
             List<String> saved = Kernel.lines(new File(home, DRIVER));
-            if (saved.size() == 2 && currentStamp.equals(saved.get(1))) {
+            if (saved.size() >= 2 && currentStamp.equals(saved.get(1))) {
                 for (Driver d : available) {
                     if (d.id.equals(saved.get(0))) {
                         available.remove(d);
@@ -413,12 +542,13 @@ final class Gpu {
     static boolean preferTurnip(File home, String stamp, Device device, boolean preferSoc) {
         List<String> record = home != null ? Kernel.lines(new File(home, DRIVER))
                 : java.util.Collections.emptyList();
-        if (preferSoc && (record.size() != 2 || !stamp.equals(record.get(1)))) return true;
-        if (record.equals(java.util.Arrays.asList("turnip", stamp))) return true;
+        boolean stamped = record.size() >= 2 && stamp.equals(record.get(1));
+        if (preferSoc && !stamped) return true;
+        if (stamped && "turnip".equals(record.get(0))) return true;
         // The probe only creates a device. It can still be lost drawing the first
         // login frame. Check the previous boot's first 64 KiB before clearing it.
         return home != null && device == Device.MAC
-                && record.equals(java.util.Arrays.asList("system", stamp))
+                && stamped && "system".equals(record.get(0))
                 && says(new File(home, "gpu-host.log"), 0, "(rt-device-lost)");
     }
 
@@ -444,10 +574,15 @@ final class Gpu {
         return o;
     }
 
-    /** Records the driver that took the device, with this package's and this system's stamp. */
-    private static void remember(Context c, File home, Driver drv) {
+    static String formatRecord(Attempt a, String stamp, boolean persistMode) {
+        String mode = persistMode ? a.mode() : "";
+        return a.driver.id + "\n" + stamp + "\n" + (mode.isEmpty() ? "" : mode + "\n");
+    }
+
+    /** Records the attempt that took the device, with this package's and this system's stamp. */
+    private static void remember(Context c, File home, Attempt a, boolean persistMode) {
         if (home == null) return;
-        String record = drv.id + "\n" + stamp(c) + "\n";
+        String record = formatRecord(a, stamp(c), persistMode);
         try (OutputStream out = new FileOutputStream(new File(home, DRIVER))) {
             out.write(record.getBytes(java.nio.charset.StandardCharsets.UTF_8));
         } catch (IOException e) {
@@ -564,13 +699,17 @@ final class Gpu {
     }
 
     /** What scripts/boot-gpu.sh gives ikernel, and why, is said there. */
-    private static List<String> options(Context c, File home, boolean small, boolean enableCamera) {
+    private static List<String> options(Context c, File home, boolean small, boolean enableCamera,
+            boolean full) {
         List<String> o = serviceOptions(home, false, enableCamera);
         if (Device.current(c) != Device.MAC) {
             Collections.addAll(o, "--system-env", "CA_DISABLE_PRECOMPILED_PIPELINES=1",
                     "--system-env", "CA_DISABLE_COMPRESSED_CG_IMAGES=1");
         }
-        Collections.addAll(o, "--system-env", "RB_DISABLE_GPU=1",
+        // `full` (Attempt.full): RenderBox draws on the GPU too. False keeps RenderBox on the CPU
+        // while CoreAnimation compositing, blurs, backdrops, wallpapers, and Metal apps stay on GPU.
+        if (!full) Collections.addAll(o, "--system-env", "RB_DISABLE_GPU=1");
+        Collections.addAll(o,
                 "--system-env", "CA_DISABLE_COMPUTE_BLUR=1",
                 "--system-env", "CA_DISABLE_BACKDROP_COMPUTE=1",
                 "--system-env", "CA_DISABLE_COMPUTE_COPY_BASE_MIP=1",
@@ -712,6 +851,54 @@ final class Gpu {
         File stamp = BundleAssets.stampFile(new File(c.getFilesDir(), "bundle-stamps"), from, to);
         return BundleAssets.install(
                 new File(c.getApplicationInfo().sourceDir), from, to, false, GuestFiles::chmod, stamp) > 0;
+    }
+
+    /** Bytes re-read before the last offset, so a marker split across two reads is still seen. */
+    private static final int LOST_DEVICE_OVERLAP = 128;
+
+    /**
+     * Whether this boot's GPU's host log says the device was lost (MainActivity.watchBoot): the
+     * guest keeps running on a lost device with its screen frozen. `offset` holds the byte up to
+     * which the log has been checked (its element 0 updated); the file is re-read from a small
+     * overlap before it, or from 0 if the log shrank (truncated or replaced). When it has not
+     * grown, nothing is read or allocated. `null` checks the whole log.
+     */
+    static boolean lostDevice(File home, long[] offset) {
+        File log = new File(home, "gpu-host.log");
+        long len = log.length();
+        long from = offset != null && offset.length > 0 ? offset[0] : 0;
+        if (len < from) from = 0;  // truncated or rotated
+        if (len == from) {
+            if (offset != null && offset.length > 0) offset[0] = from;
+            return false;
+        }
+        boolean lost = saysRange(log, Math.max(0, from - LOST_DEVICE_OVERLAP), len, "(rt-device-lost)");
+        if (offset != null && offset.length > 0) offset[0] = len;
+        return lost;
+    }
+
+    /**
+     * Whether `log`, from byte `from` to byte `to`, says `what`; reads it in 64 KiB chunks with
+     * an overlap of `what`'s length less one, so a marker straddling a chunk is still found.
+     */
+    private static boolean saysRange(File log, long from, long to, String what) {
+        try (RandomAccessFile r = new RandomAccessFile(log, "r")) {
+            long end = Math.min(to, r.length());
+            long pos = Math.max(0, from);
+            int overlap = Math.max(0, what.length() - 1);
+            while (pos < end) {
+                r.seek(pos);
+                byte[] b = new byte[(int) Math.min(65536, end - pos)];
+                r.readFully(b);
+                if (new String(b, StandardCharsets.ISO_8859_1).contains(what))
+                    return true;
+                if (pos + b.length >= end) break;
+                pos += b.length - overlap;
+            }
+            return false;
+        } catch (IOException e) {
+            return false;
+        }
     }
 
     /** Whether `log`, from byte `from` on (its first 64 KiB of that), says `what`. */
