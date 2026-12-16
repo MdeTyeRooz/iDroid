@@ -201,6 +201,7 @@ final class Kernel {
             if (video != null) cmd.addAll(beforeExtra, decoders);
         }
         try {
+            LogShare.beforeBoot(home);
             process = new ProcessBuilder(cmd)
                     .directory(home)
                     .redirectErrorStream(true)
@@ -268,6 +269,20 @@ final class Kernel {
         synchronized (bootLock) {  // a boot cannot begin between the check and the report
             if (boot == generation) report.run();
         }
+    }
+
+    /**
+     * Ends a boot this app process started, unless a later one has begun meanwhile: what the
+     * boot watcher does for a GPU whose device was lost (the guest keeps running, its screen
+     * frozen, and only a fresh boot brings the device back). Called outside bootLock, as
+     * watchEnd calls shutdown: boot takes this class before that lock, and both orders here
+     * would deadlock.
+     */
+    static void end(int boot) {
+        synchronized (bootLock) {
+            if (boot != generation) return;
+        }
+        shutdown();
     }
 
     /**
@@ -773,7 +788,7 @@ final class Kernel {
      * take a slow system for a gone one and end it. A listener whose queue is full answers too.
      * Not on the main thread.
      */
-    private static boolean panelAnswers(Context c) {
+    static boolean panelAnswers(Context c) {
         File path = PanelLink.socketPath(c);
         if (!path.exists()) return false;
         // Natively the connect does not wait: on a full queue it says so (EAGAIN) at once.

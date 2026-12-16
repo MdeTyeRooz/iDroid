@@ -67,7 +67,7 @@ public final class SettingsActivity extends Activity {
     private AlertDialog crashes;
     private static final int REQUEST_LAN = 37;
     private static final String LAN = android.Manifest.permission.ACCESS_LOCAL_NETWORK;
-    private TextView lanDetail;
+    private TextView lanDetail, locationDetail;
     private DisplayManager displayManager;
     private android.content.SharedPreferences panelPrefs;
     private final android.content.SharedPreferences.OnSharedPreferenceChangeListener panelPrefListener =
@@ -125,6 +125,7 @@ public final class SettingsActivity extends Activity {
             } else if (page == Page.MAC_DESKTOP && !isFinishing() && !isDestroyed()) render();
         }
         if (lanDetail != null) lanDetail.setText(lanSummary());
+        if (locationDetail != null) locationDetail.setText(locationSummary());
         resumedOnce = true;
     }
 
@@ -232,6 +233,7 @@ public final class SettingsActivity extends Activity {
 
     private void render() {
         body.removeAllViews();
+        locationDetail = null;
         updateDetail = logsDetail = desktopDetail = macTouchDetail = null;
         switch (page) {
             case MAIN: main(); break;
@@ -313,6 +315,8 @@ public final class SettingsActivity extends Activity {
                     v -> { Installer.recover(this); InstallHistory.show(this); });
             row(g, getString(R.string.net_check), getString(R.string.net_check_detail),
                     v -> NetworkCheck.show(this, current));
+            locationDetail = row(g, getString(R.string.location_access), getString(locationSummary()),
+                    v -> appPermissions());
         }
         if (Build.VERSION.SDK_INT >= 37) {
             lanDetail = row(g, getString(R.string.net_lan), getString(lanSummary()), v -> manageLan());
@@ -378,6 +382,12 @@ public final class SettingsActivity extends Activity {
         bar.leftMargin = bar.rightMargin = dp(16);
         bar.bottomMargin = dp(12);
         g.addView(brightness, bar);
+        if (current == Device.PHONE) {
+            android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
+            ui.switchRow(g, getString(R.string.panel_guest), getString(R.string.panel_guest_detail),
+                    prefs.getBoolean(WindowBrightness.GUEST, false),
+                    (button, checked) -> prefs.edit().putBoolean(WindowBrightness.GUEST, checked).apply());
+        }
         if (current == Device.MAC) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
             String label = getString(R.string.settings_mac_touch);
@@ -426,12 +436,19 @@ public final class SettingsActivity extends Activity {
                                 | android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP));
             });
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
+            ui.switchRow(guest, getString(R.string.stop_on_remove), getString(R.string.stop_on_remove_detail),
+                    prefs.getBoolean(BackgroundService.STOP_ON_REMOVE, false),
+                    (button, checked) -> prefs.edit().putBoolean(BackgroundService.STOP_ON_REMOVE, checked).apply());
             ui.switchRow(guest, getString(R.string.nav_button), getString(R.string.nav_button_detail),
                     prefs.getBoolean(QuickButton.ENABLED, false),
                     (button, checked) -> prefs.edit().putBoolean(QuickButton.ENABLED, checked).apply());
             ui.switchRow(guest, getString(R.string.settings_camera), getString(R.string.settings_camera_detail),
                     prefs.getBoolean(CameraLink.ENABLED, true),
                     (button, checked) -> prefs.edit().putBoolean(CameraLink.ENABLED, checked).apply());
+            if (prefs.getBoolean(CameraLink.HAS_WIDE, false))
+                ui.switchRow(guest, getString(R.string.camera_wide), getString(R.string.camera_wide_detail),
+                        prefs.getBoolean(CameraLink.PREFER_WIDE, false),
+                        (button, checked) -> prefs.edit().putBoolean(CameraLink.PREFER_WIDE, checked).apply());
             row(guest, getString(R.string.clip_title), getString(R.string.clip_detail), v -> GuestClipboard.menu(this));
             boolean optedIn = MicLink.optedIn(this);
             micEnabled = MicLink.enabled(this);
@@ -450,6 +467,7 @@ public final class SettingsActivity extends Activity {
         row(g, getString(R.string.settings_feedback), getString(R.string.settings_feedback_detail), v -> feedback());
         logsDetail = ui.row(g, getString(R.string.settings_logs), getString(R.string.settings_logs_detail),
                 R.string.settings_logs_help, v -> shareLogs());
+        row(g, getString(R.string.logs_text), getString(R.string.logs_text_detail), v -> previewLogs());
         if (collecting) logsDetail.setText(R.string.logs_collecting);
         g = group(getString(R.string.settings_developer_diagnostics));
         row(g, getString(R.string.diag_title), null, v -> diagnostics.show(this));
@@ -1350,7 +1368,15 @@ public final class SettingsActivity extends Activity {
             requestPermissions(new String[]{LAN}, REQUEST_LAN);
             return;
         }
-        // Users can revoke access here, or enable it after Android stops prompting.
+        appPermissions();
+    }
+
+    private int locationSummary() {
+        return LocationLink.granted(this) ? R.string.location_allowed : R.string.location_denied;
+    }
+
+    // Users can revoke access here, or enable it after Android stops prompting.
+    private void appPermissions() {
         try {
             startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                     android.net.Uri.fromParts("package", getPackageName(), null)));
@@ -1504,6 +1530,32 @@ public final class SettingsActivity extends Activity {
         }, "app-crashes").start();
     }
 
+    private void previewLogs() {
+        if (collecting) return;
+        collecting = true;
+        android.content.Context app = getApplicationContext();
+        new Thread(() -> {
+            String text = LogShare.excerpt(app);
+            runOnUiThread(() -> {
+                collecting = false;
+                if (isFinishing() || isDestroyed()) return;
+                android.widget.EditText editor = new android.widget.EditText(this);
+                editor.setMaxLines(10);
+                editor.setTextSize(13);
+                editor.setSaveEnabled(false);
+                editor.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                        | android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                        | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+                editor.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(40000)});
+                editor.setText(text);
+                Dialogs.builder(this).setTitle(R.string.logs_text).setMessage(R.string.logs_text_detail)
+                        .setView(editor).setNegativeButton(android.R.string.cancel, null)
+                        .setPositiveButton(R.string.exit_share, (d, w) ->
+                                LogShare.shareSummary(this, editor.getText().toString())).show();
+            });
+        }, "log-preview").start();
+    }
+
     /** The logs in an archive (LogShare), made on a thread of its own, then the share sheet. */
     private void shareLogs() {
         if (collecting) return;
@@ -1535,13 +1587,25 @@ public final class SettingsActivity extends Activity {
         }, "logs").start();
     }
 
-    /**
-     * GitHub's chooser of what to open: the bug form (ISSUE_TEMPLATE/bug.yml), or Discussions
-     * for a question or an idea. Not issues/new with a text, which opens a blank issue past the
-     * form. The device's facts reach the report in the logs' device.txt.
-     */
     private void feedback() {
-        UpdateCheck.open(this, SOURCE + "/issues/new/choose");
+        String soc = Build.VERSION.SDK_INT >= 31 ? Build.SOC_MODEL : Build.HARDWARE;
+        String phone = Build.MANUFACTURER + " " + Build.MODEL + ", " + soc
+                + ", Android " + Build.VERSION.RELEASE;
+        String version = version();
+        // Show exactly what goes in the URL before leaving the app. Keep the chooser
+        // for questions, ideas and reports without device details.
+        String[] choices = {getString(R.string.feedback_prefill) + "\n" + version + " · " + phone,
+                getString(R.string.feedback_chooser)};
+        Dialogs.builder(this).setTitle(R.string.settings_feedback)
+                .setItems(choices, (dialog, which) -> {
+                    // Use the field ids in bug.yml. A body parameter bypasses the required form.
+                    String url = which == 0 ? android.net.Uri.parse(SOURCE + "/issues/new").buildUpon()
+                            .appendQueryParameter("template", "bug.yml")
+                            .appendQueryParameter("version", version)
+                            .appendQueryParameter("device", phone).build().toString()
+                            : SOURCE + "/issues/new/choose";
+                    UpdateCheck.open(this, url);
+                }).setNegativeButton(android.R.string.cancel, null).show();
     }
 
     /** This device and app, as a Markdown list: the logs' device.txt. */

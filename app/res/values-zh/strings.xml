@@ -133,7 +133,7 @@
     <string name="notice_continue">我知道了</string>
 
     <string name="first_boot_title">首次启动</string>
-    <string name="first_boot_body">iOS 的首次启动会建立应用注册库和主屏幕，<b>大约需要一分钟</b>，以后启动会更快。\n\n• 保持 iDroid 在前台、屏幕常亮。不要从最近任务里划掉它：那会结束 iOS。\n• 最好接上充电器：处理器会满负荷工作。\n• 从左边缘滑动的 Android 返回手势就是 iOS 的返回；音量键就是 iPhone 的音量键。</string>
+    <string name="first_boot_body">iOS 的首次启动会建立应用注册库和主屏幕，<b>大约需要一分钟</b>，以后启动会更快。\n\n• 保持 iDroid 在前台、屏幕常亮。不要从最近任务里划掉它：这可能会中断设置。\n• 最好接上充电器：处理器会满负荷工作。\n• 从左边缘滑动的 Android 返回手势就是 iOS 的返回；音量键就是 iPhone 的音量键。</string>
     <string name="first_boot_body_mac">macOS 首次启动会进入登录窗口并初始化桌面环境，<b>大约需要一分钟</b>，以后启动会更快。\n\n• 在登录窗口使用初始账号 <b>darwin</b> 和密码 <b>darwin</b> 登录。\n• 屏幕默认支持原生触屏。下拉（或轻点）顶部中央的小刘海拉手可展开 Mac 控制栏，随时在原生触屏与<b>触控板</b>模式间切换（单指移动指针、轻点左键、按住半秒再滑动拖动窗口、双指右键或滚动）。\n• 可通过顶部控制栏或右下角悬浮 <b>⌨</b> 按钮打开 Android 键盘与 Mac 修饰键（悬浮按钮可在设置中关闭）。\n• 保持 iDroid 在前台、屏幕常亮，最好接上充电器。</string>
     <string name="first_boot_start">启动 iOS</string>
     <string name="first_boot_no_firmware">固件还没有安装。</string>
@@ -203,10 +203,15 @@
     <string name="settings_nav_bar">安卓导航栏</string>
     <string name="settings_nav_bar_on">始终显示在屏幕下方，从底部边缘上滑总是交给 iOS</string>
     <string name="settings_nav_bar_off">隐藏；从底部边缘滑动可能会让它重新出现</string>
+    <string name="location_access">Android 定位权限</string>
+    <string name="location_allowed">已允许。还需在客体系统中为各应用授权。</string>
+    <string name="location_denied">未允许。如需在地图中定位，请点按此处，进入“权限 → 位置信息”，允许仅在使用 iDroid 时访问。</string>
     <string name="settings_camera">iPhone 相机</string>
     <string name="settings_camera_detail">不使用相机时可关闭此功能，减少内存和 GPU 占用。下次启动 iOS 时生效。</string>
     <string name="settings_pip">画中画</string>
     <string name="settings_pip_on">返回安卓桌面时，在小窗中显示 %1$s</string>
+    <string name="stop_on_remove">划掉任务时关闭 iOS</string>
+    <string name="stop_on_remove_detail">从安卓最近任务中划掉 iPhone 会结束当前会话，未保存的内容可能丢失。仅返回桌面会继续运行。</string>
     <string name="settings_pip_off">返回安卓桌面时，将 %1$s 放到后台</string>
     <string name="settings_watch_charger">手表放在充电器上</string>
     <string name="settings_watch_charger_on">随手机充电，闲置时进入床头钟模式</string>
@@ -267,6 +272,8 @@
     <string name="settings_feedback_detail">在 GitHub 上提交：问题报告、提问或建议</string>
     <string name="settings_logs">分享日志</string>
     <string name="settings_logs_detail">iOS、GPU 和安装过程的日志，打包成 ZIP 文件</string>
+    <string name="logs_text">文本日志</string>
+    <string name="logs_text_detail">如果 ZIP 上传失败，可以预览设备信息和日志片段。分享前请删除个人信息。</string>
     <string name="logs_collecting">正在收集日志…</string>
     <string name="logs_failed">收集日志失败：%1$s</string>
     <string name="settings_about">关于</string>
@@ -332,4 +339,8 @@
     <string name="running_channel">系统运行中</string>
     <string name="running_title">iOS 正在运行</string>
     <string name="running_text">在后台保持运行，以便通知和计时器继续工作。</string>
+    <string name="camera_wide">优先使用超广角</string>
+    <string name="camera_wide_detail">下次打开 iPhone 后置相机时使用最广视角。iOS 中的变焦标签保持不变。</string>
+    <string name="feedback_prefill">使用以下信息打开问题表单</string>
+    <string name="feedback_chooser">不分享设备信息，前往 GitHub 选择</string>
 </resources>

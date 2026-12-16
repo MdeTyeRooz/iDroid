@@ -14,6 +14,8 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.RandomAccessFile;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -139,6 +141,7 @@ final class Gpu {
                         && new File(bundleDst, "Contents/MacOS/reims-graphics").exists();
                 if (!hasMacBundle) return Collections.emptyList();
             }
+            invalidateStaleCache(c, dir, host, bundleDst);
             // Inspect the previous boot's log before clearing it (preferTurnip).
             List<Attempt> order = attempts(c, home, device);
             log.delete();
@@ -779,10 +782,92 @@ final class Gpu {
         return allowed;
     }
 
+    /** Clear compiled pipeline/shader caches when the APK, GPU binaries, or OS fingerprint changes. */
+    private static void invalidateStaleCache(Context c, File dir, File host, File bundleDst) {
+        File bundleBin = new File(bundleDst, "reims-graphics");
+        if (!bundleBin.exists()) bundleBin = new File(bundleDst, "Contents/MacOS/reims-graphics");
+        File apk = new File(c.getApplicationInfo().sourceDir);
+        String fp = apk.length() + ":" + apk.lastModified()
+                + "|" + host.length() + ":" + host.lastModified()
+                + "|" + bundleBin.length() + ":" + bundleBin.lastModified()
+                + "|" + Build.FINGERPRINT;
+        File marker = new File(dir, ".cache-version");
+        List<String> prev = Kernel.lines(marker);
+        if (!prev.isEmpty() && fp.equals(prev.get(0).trim())) return;
+        File cacheDir = new File(dir, ".cache");
+        deleteTree(new File(cacheDir, "reims-vgpu-rt"));
+        deleteTree(new File(cacheDir, "mesa"));
+        try (FileOutputStream out = new FileOutputStream(marker)) {
+            out.write((fp + "\n").getBytes(StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            Log.w(TAG, "cannot write gpu cache version marker", e);
+        }
+    }
+
+    private static void deleteTree(File f) {
+        if (f == null || !f.exists()) return;
+        if (!Files.isSymbolicLink(f.toPath())) {
+            File[] children = f.listFiles();
+            if (children != null) {
+                for (File child : children) deleteTree(child);
+            }
+        }
+        f.delete();
+    }
+
     /** The bundle's files (those under `from` in the package) into `to`, where they differ; false where the package has none. */
     private static boolean installBundle(Context c, String from, File to) throws IOException {
+        File stamp = BundleAssets.stampFile(new File(c.getFilesDir(), "bundle-stamps"), from, to);
         return BundleAssets.install(
-                new File(c.getApplicationInfo().sourceDir), from, to, false, GuestFiles::chmod) > 0;
+                new File(c.getApplicationInfo().sourceDir), from, to, false, GuestFiles::chmod, stamp) > 0;
+    }
+
+    /** Bytes re-read before the last offset, so a marker split across two reads is still seen. */
+    private static final int LOST_DEVICE_OVERLAP = 128;
+
+    /**
+     * Whether this boot's GPU's host log says the device was lost (MainActivity.watchBoot): the
+     * guest keeps running on a lost device with its screen frozen. `offset` holds the byte up to
+     * which the log has been checked (its element 0 updated); the file is re-read from a small
+     * overlap before it, or from 0 if the log shrank (truncated or replaced). When it has not
+     * grown, nothing is read or allocated. `null` checks the whole log.
+     */
+    static boolean lostDevice(File home, long[] offset) {
+        File log = new File(home, "gpu-host.log");
+        long len = log.length();
+        long from = offset != null && offset.length > 0 ? offset[0] : 0;
+        if (len < from) from = 0;  // truncated or rotated
+        if (len == from) {
+            if (offset != null && offset.length > 0) offset[0] = from;
+            return false;
+        }
+        boolean lost = saysRange(log, Math.max(0, from - LOST_DEVICE_OVERLAP), len, "(rt-device-lost)");
+        if (offset != null && offset.length > 0) offset[0] = len;
+        return lost;
+    }
+
+    /**
+     * Whether `log`, from byte `from` to byte `to`, says `what`; reads it in 64 KiB chunks with
+     * an overlap of `what`'s length less one, so a marker straddling a chunk is still found.
+     */
+    private static boolean saysRange(File log, long from, long to, String what) {
+        try (RandomAccessFile r = new RandomAccessFile(log, "r")) {
+            long end = Math.min(to, r.length());
+            long pos = Math.max(0, from);
+            int overlap = Math.max(0, what.length() - 1);
+            while (pos < end) {
+                r.seek(pos);
+                byte[] b = new byte[(int) Math.min(65536, end - pos)];
+                r.readFully(b);
+                if (new String(b, StandardCharsets.ISO_8859_1).contains(what))
+                    return true;
+                if (pos + b.length >= end) break;
+                pos += b.length - overlap;
+            }
+            return false;
+        } catch (IOException e) {
+            return false;
+        }
     }
 
     /** Whether `log`, from byte `from` on (its first 64 KiB of that), says `what`. */
