@@ -152,6 +152,42 @@ void test_timeout_triggers_present_none_once() {
   worker.join();
 }
 
+void test_surface_release_routing_and_timeout() {
+  AsyncBlockReclaim q;
+  std::atomic<uint32_t> timed_surface{0};
+  std::atomic<uint32_t> completed_surface{0};
+  std::atomic<uint32_t> completed_status{999};
+
+  std::thread worker([&] {
+    for (;;) {
+      AsyncBlockReclaim::Ready item{};
+      uint64_t off = 0;
+      uint32_t surf = 0;
+      auto step = q.next_step(&item, &off, std::chrono::milliseconds(20), &surf);
+      if (step == AsyncBlockReclaim::Step::kStopped) break;
+      if (step == AsyncBlockReclaim::Step::kTimedOut) {
+        timed_surface.store(surf, std::memory_order_relaxed);
+      } else {
+        completed_surface.store(item.surface, std::memory_order_relaxed);
+        completed_status.store(item.status, std::memory_order_relaxed);
+        q.finish_context_item(item.context);
+      }
+    }
+  });
+
+  q.register_pending(400, 12, 0x90000, 16384, /*surface=*/777);
+  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  check(timed_surface.load() == 777, "surface timeout reports stuck IOSurfaceID");
+
+  check(q.complete(400, 5), "refused surface release completes with non-OK status");
+  q.wait_context(12);
+  check(completed_surface.load() == 777, "completed Ready preserves IOSurfaceID");
+  check(completed_status.load() == 5, "completed Ready preserves non-OK status");
+
+  q.stop();
+  worker.join();
+}
+
 }  // namespace
 
 int main() {
@@ -159,6 +195,7 @@ int main() {
   test_basic_reclaim_and_out_of_order_completion();
   test_wait_context_blocks_until_reclaim_finishes();
   test_timeout_triggers_present_none_once();
+  test_surface_release_routing_and_timeout();
   printf("blockreclaimtest: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;
 }

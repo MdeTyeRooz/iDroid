@@ -337,6 +337,33 @@ void test_workload_increase_on_idle_resume() {
         "without API 36 workload increase, idle resume still keeps boosted duration fallback");
 }
 
+void test_stalled_presents_reach_hint_service() {
+  Fake fake;
+  g = &fake;
+  fake.threads = {101, 102};
+  fake.now = 1000000000;
+  FrameHint hint(seam_say, test_seams(), &fake);
+  // Drawn frame followed by a timed-out present (drawn = false) after 1 s: both reach ADPF,
+  // while only the drawn frame enters swap-to-picture stats and the timeout is logged separately.
+  hint.report(8000000, 16666667, 0, true);
+  fake.now += 1000000000;
+  hint.report(250000000, 16666667, 0, false);
+  check(fake.reports.size() == 2 && fake.reports[1] == 250000000,
+        "stalled present duration is still reported to ADPF");
+  bool saw_timeout_log = false;
+  for (const auto& s : fake.log)
+    if (s.find("1 presents timed out") != std::string::npos) saw_timeout_log = true;
+  check(saw_timeout_log, "timed-out present count is logged separately");
+  // Also verify zero-drawn window does not crash and logs 0 frames drawn.
+  fake.log.clear();
+  fake.now += 1000000000;
+  hint.report(250000000, 16666667, 0, false);
+  bool saw_zero_drawn = false;
+  for (const auto& s : fake.log)
+    if (s.find("0 frames drawn") != std::string::npos) saw_zero_drawn = true;
+  check(saw_zero_drawn, "all-stalled window logs 0 frames drawn safely");
+}
+
 }  // namespace
 
 int main() {
@@ -350,6 +377,7 @@ int main() {
   test_recreate_without_set_threads();
   test_frame_threads_prioritized();
   test_workload_increase_on_idle_resume();
+  test_stalled_presents_reach_hint_service();
   test_vgpu_threads_above_host_and_workers();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
