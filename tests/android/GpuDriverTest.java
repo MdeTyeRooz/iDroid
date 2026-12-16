@@ -23,9 +23,9 @@ public class GpuDriverTest {
         List<Gpu.Driver> system = Arrays.asList(Gpu.Driver.SYSTEM);
         List<Gpu.Driver> bundled = Arrays.asList(Gpu.Driver.TURNIP, Gpu.Driver.SYSTEM, Gpu.Driver.PANVK);
         // All normal drivers, in the requested order, before any small-floor attempt. The
-        // phone's small floor then tries the compositor on the GPU with RenderBox on the CPU
-        // before the settled apps-on-GPU attempt (gpu-full-try falls to it if a trial fails).
-        List<Gpu.Attempt> phone = Gpu.attempts(Device.PHONE, bundled, true, false, 0);
+        // phone's small floor runs the compositor on the GPU with RenderBox on the CPU
+        // (Probe.YES) unless the user explicitly created gpu-apps-only.
+        List<Gpu.Attempt> phone = Gpu.attempts(Device.PHONE, bundled, true, false);
         checkAttempt(phone.get(0), Gpu.Driver.TURNIP, false, false, Gpu.Probe.YES);
         checkAttempt(phone.get(1), Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
         checkAttempt(phone.get(2), Gpu.Driver.PANVK, false, false, Gpu.Probe.EXPERIMENTAL);
@@ -35,66 +35,66 @@ public class GpuDriverTest {
         checkAttempt(phone.get(6), Gpu.Driver.TURNIP, true, false, Gpu.Probe.SERVICES);
         checkAttempt(phone.get(7), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.SERVICES);
         checkAttempt(phone.get(8), Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL);
-        // A trial that did not land is not tried again: 1 skips the full-GPU rung.
-        List<Gpu.Attempt> afterYes = Gpu.attempts(Device.PHONE, bundled, true, false, 1);
-        if (afterYes.size() != 8) throw new AssertionError("full-GPU rung not skipped");
-        checkAttempt(afterYes.get(3), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.APPS);
+        // Explicit gpu-apps-only override skips Probe.YES on both full and small floors.
+        List<Gpu.Attempt> appsOnlyPhone = Gpu.attempts(Device.PHONE, bundled, true, true);
+        if (appsOnlyPhone.size() != 8) throw new AssertionError("appsOnly must skip small-floor Probe.YES");
+        checkAttempt(appsOnlyPhone.get(3), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.APPS);
         // Drawing on the CPU is opt-in: without cpu=true, SERVICES attempts are excluded while
         // the small-floor GPU rungs (Probe.YES and Probe.APPS) remain enabled.
-        List<Gpu.Attempt> gpuOnly = Gpu.attempts(Device.PHONE, bundled, true, false, 0, false);
+        List<Gpu.Attempt> gpuOnly = Gpu.attempts(Device.PHONE, bundled, true, false, false);
         if (gpuOnly.size() != 7) throw new AssertionError("attempts without CPU drawing: " + gpuOnly.size());
         for (Gpu.Attempt a : gpuOnly)
             if (a.probe.cpuRendering()) throw new AssertionError(a.name() + " draws on the CPU");
         checkAttempt(gpuOnly.get(3), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.YES);
-        if (Gpu.attempts(Device.PHONE, bundled, true, false, 0, true).size() != phone.size())
+        if (Gpu.attempts(Device.PHONE, bundled, true, false, true).size() != phone.size())
             throw new AssertionError("attempts with CPU drawing allowed");
         // A package without the shim still tries the small-floor compositor/apps rungs, and
         // retains the wallpaper and camera path.
-        List<Gpu.Attempt> bare = Gpu.attempts(Device.PHONE, system, false, false, 0);
+        List<Gpu.Attempt> bare = Gpu.attempts(Device.PHONE, system, false, false);
         if (bare.size() != 4) throw new AssertionError("unexpected attempt without shim");
         checkAttempt(bare.get(1), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.YES);
         checkAttempt(bare.get(2), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.APPS);
         checkAttempt(bare.get(3), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.SERVICES);
-        checkAttempt(Gpu.attempts(Device.PHONE, system, true, true, 0).get(0),
+        checkAttempt(Gpu.attempts(Device.PHONE, system, true, true).get(0),
                 Gpu.Driver.SYSTEM, false, false, Gpu.Probe.APPS);
-        List<Gpu.Attempt> watch = Gpu.attempts(Device.WATCH, system, true, false, 0);
+        List<Gpu.Attempt> watch = Gpu.attempts(Device.WATCH, system, true, false);
         checkAttempt(watch.get(1), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.APPS);
         checkAttempt(watch.get(2), Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
-        List<Gpu.Attempt> pad = Gpu.attempts(Device.PAD, system, false, false, 0);
+        List<Gpu.Attempt> pad = Gpu.attempts(Device.PAD, system, false, false);
         if (pad.size() != 2) throw new AssertionError("iPad without adapter");
         checkAttempt(pad.get(0), Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
         checkAttempt(pad.get(1), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.SERVICES);
         // An app-capable driver still wins over wallpaper-only acceleration.
-        List<Gpu.Attempt> adapted = Gpu.attempts(Device.PAD, system, true, false, 0);
+        List<Gpu.Attempt> adapted = Gpu.attempts(Device.PAD, system, true, false);
         if (adapted.size() != 3) throw new AssertionError("iPad with adapter");
         checkAttempt(adapted.get(1), Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
         checkAttempt(adapted.get(2), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.SERVICES);
-        checkAttempt(Gpu.attempts(Device.MAC, system, true, false, 0).get(1),
+        checkAttempt(Gpu.attempts(Device.MAC, system, true, false).get(1),
                 Gpu.Driver.SYSTEM, true, true, Gpu.Probe.YES);
 
         // Remembered small/adapt attempts jump ahead of full-floor probes on the next boot.
         List<Gpu.Attempt> panvkSmall = Gpu.attempts(Device.PHONE,
-                Arrays.asList(Gpu.Driver.PANVK, Gpu.Driver.SYSTEM, Gpu.Driver.TURNIP), true, false, 0);
+                Arrays.asList(Gpu.Driver.PANVK, Gpu.Driver.SYSTEM, Gpu.Driver.TURNIP), true, false);
         Gpu.promoteRemembered(panvkSmall, Arrays.asList("panvk", "current", "small"), "current");
         checkAttempt(panvkSmall.get(0), Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL);
         checkAttempt(panvkSmall.get(1), Gpu.Driver.PANVK, false, false, Gpu.Probe.EXPERIMENTAL);
 
-        List<Gpu.Attempt> systemSmall = Gpu.attempts(Device.PHONE, system, true, false, 0);
+        List<Gpu.Attempt> systemSmall = Gpu.attempts(Device.PHONE, system, true, false);
         Gpu.promoteRemembered(systemSmall, Arrays.asList("system", "current", "small"), "current");
         checkAttempt(systemSmall.get(0), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.YES);
 
-        List<Gpu.Attempt> systemAdapt = Gpu.attempts(Device.PHONE, system, true, false, 0);
+        List<Gpu.Attempt> systemAdapt = Gpu.attempts(Device.PHONE, system, true, false);
         Gpu.promoteRemembered(systemAdapt, Arrays.asList("system", "current", "adapt"), "current");
         checkAttempt(systemAdapt.get(0), Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
 
         // Stale stamps or an explicit/preferred driver ahead of the saved one are not overridden.
         List<Gpu.Attempt> stale = Gpu.attempts(Device.PHONE,
-                Arrays.asList(Gpu.Driver.PANVK, Gpu.Driver.SYSTEM), true, false, 0);
+                Arrays.asList(Gpu.Driver.PANVK, Gpu.Driver.SYSTEM), true, false);
         Gpu.promoteRemembered(stale, Arrays.asList("panvk", "old", "small"), "current");
         checkAttempt(stale.get(0), Gpu.Driver.PANVK, false, false, Gpu.Probe.EXPERIMENTAL);
 
         List<Gpu.Attempt> overridden = Gpu.attempts(Device.PHONE,
-                Arrays.asList(Gpu.Driver.SYSTEM, Gpu.Driver.PANVK), true, false, 0);
+                Arrays.asList(Gpu.Driver.SYSTEM, Gpu.Driver.PANVK), true, false);
         Gpu.promoteRemembered(overridden, Arrays.asList("panvk", "current", "small"), "current");
         checkAttempt(overridden.get(0), Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
 
@@ -106,7 +106,7 @@ public class GpuDriverTest {
         String afterTimeout = Gpu.formatRecord(adaptedAttempt, "current", false);
         if (!afterTimeout.equals("system\ncurrent\n"))
             throw new AssertionError("timeout must not persist reduced mode: " + afterTimeout);
-        List<Gpu.Attempt> recovered = Gpu.attempts(Device.PHONE, system, true, false, 0);
+        List<Gpu.Attempt> recovered = Gpu.attempts(Device.PHONE, system, true, false);
         Gpu.promoteRemembered(recovered, Arrays.asList(afterTimeout.trim().split("\n")), "current");
         checkAttempt(recovered.get(0), Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
     }
@@ -120,8 +120,16 @@ public class GpuDriverTest {
                 || Gpu.Probe.APPS.cpuRendering()) throw new AssertionError("CPU performance notice");
         File home = Files.createTempDirectory("gpu-driver").toFile();
         File driver = new File(home, "gpu-driver"), log = new File(home, "gpu-host.log");
+        File legacyTry = new File(home, "gpu-full-try"), legacyFailed = new File(home, "gpu-full-failed");
         File isp = new File(home, "root/System/Library/MediaCapture/ISP.mediacapture");
         try {
+            // Legacy trial/ban markers from earlier builds must be deleted so Mali-G68 returns to Probe.YES.
+            Files.write(legacyTry.toPath(), Arrays.asList("1", "current"));
+            Files.write(legacyFailed.toPath(), Arrays.asList("1", "current"));
+            Gpu.clearLegacyFullMarkers(home);
+            if (legacyTry.exists() || legacyFailed.exists())
+                throw new AssertionError("legacy gpu-full-* markers were not cleared");
+
             List<String> expected = new java.util.ArrayList<>(Arrays.asList(
                     "--gpu", "@dev.idroid.panel.gpu", "--gpu-only", "MercuryPosterExtension",
                     "--gpu-only", "CollectionsPoster"));
@@ -158,6 +166,8 @@ public class GpuDriverTest {
             if (Gpu.preferTurnip(home, "current", Device.PHONE)) throw new AssertionError("panvk");
         } finally {
             for (File f = isp; !f.equals(home); f = f.getParentFile()) Files.deleteIfExists(f.toPath());
+            Files.deleteIfExists(legacyTry.toPath());
+            Files.deleteIfExists(legacyFailed.toPath());
             Files.deleteIfExists(log.toPath());
             Files.deleteIfExists(driver.toPath());
             Files.delete(home.toPath());

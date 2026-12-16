@@ -517,6 +517,54 @@ void test_no_hal_no_guest_session() {
         "without a HAL, no session of iOS's threads is asked for");
 }
 
+void test_guest_capped_evicts_oldest_apps_and_boosts_launch() {
+  Fake fake;
+  g = &fake;
+  fake.threads = {101};
+  fake.cap = 5;
+  fake.refuse_above = 5;
+  fake.guests = {
+      {500, "backboardd"}, {501, "SpringBoard"}, {502, "OldApp1"},
+      {503, "OldApp2"},    {504, "OldApp3"},
+  };
+  FrameHint hint(seam_say, test_seams(), &fake);
+  for (int32_t tid : {500, 501, 502, 503, 504}) hint.add_guest(tid);
+  hint.report(5000000, 8000000);
+  check(fake.made.size() == 2 && fake.made[1] == std::vector<int32_t>({500, 501, 502, 503, 504}),
+        "initial 5 guest threads fill the PowerHAL cap");
+  // Opening a 6th app must keep backboardd + SpringBoard and evict OldApp1 in favor of NewApp4,
+  // and immediately notify PowerHAL of an app-launch CPU+GPU workload increase.
+  fake.guests[505] = "NewApp4";
+  hint.add_guest(505);
+  check(fake.set_to.size() == 2 &&
+            fake.set_to[1] == std::vector<int32_t>({500, 501, 503, 504, 505}),
+        "capped guest setThreads falls back to 5 keeping backboardd, SpringBoard, and newest apps");
+  check(fake.workload_increases.size() == 2 &&
+            fake.workload_increases[0].name == "idroid-app-launch" &&
+            fake.workload_increases[0].cpu && fake.workload_increases[0].gpu,
+        "app launch immediately notifies both ADPF sessions of CPU+GPU workload increase");
+}
+
+void test_sparse_home_idle_resume() {
+  Fake fake;
+  g = &fake;
+  fake.threads = {101, 102};
+  FrameHint hint(seam_say, test_seams(), &fake);
+  hint.report(4000000, 16666666);
+  // Four 100 ms (~10 Hz) lightweight Home Screen updates: > 250 ms sparse run without a single 250 ms gap.
+  for (int i = 0; i < 4; ++i) {
+    fake.now += 100000000;
+    hint.report(4000000, 16666666);
+  }
+  check(fake.workload_increases.empty(), "sparse 10 Hz Home updates do not trigger resume boost");
+  // Gesture / app launch starts: active 16 ms interval triggers immediate CPU+GPU workload boost.
+  fake.now += 16666666;
+  hint.report(4000000, 16666666);
+  check(fake.workload_increases.size() == 1 && fake.workload_increases[0].cpu &&
+            fake.workload_increases[0].gpu,
+        "transition from sparse 10 Hz Home updates to active cadence notifies CPU+GPU workload increase");
+}
+
 int main() {
   test_frame_policy();
   test_timeout_samples();
@@ -536,6 +584,8 @@ int main() {
   test_guest_session();
   test_guest_resume_and_refusal();
   test_no_hal_no_guest_session();
+  test_guest_capped_evicts_oldest_apps_and_boosts_launch();
+  test_sparse_home_idle_resume();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
     return 1;

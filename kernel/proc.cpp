@@ -638,6 +638,9 @@ bool is_protected_daemon(const char* path) {
       "PerfPowerServices",    "seld",                "aonsensed",        "dhcp6d",
       "sntpd",                "ClarityBoard",        "checkerboard",     "idroid-installd",
       "idroid-dns",           "cameracaptured",
+      // App launch, container, and installation daemons: killing them stalls app cold launches.
+      "cryptexd",             "installd",            "appstored",        "containermanagerd_system",
+      "frontboardd",          "assertiond",          "com.apple.MobileInstallationHelperService",
       // macOS core session, input, display, directory, and sandbox daemons.
       "WindowServer",         "hidd",                "opendirectoryd",   "diskarbitrationd",
       "logind",               "loginwindow",         "coreaudiod",       "iconservicesd",
@@ -786,14 +789,17 @@ void shed_under_pressure() {
     }
   }
   // A batch a tick, lowest tier first. Shed processes come back (chronod respawns a shed
-  // widget extension), so not the same path twice in 20 s: re-killing it each second is churn,
-  // not relief. Capacity 512 (> 20 s * 16 severe kills/s = 320), only expired slots reused,
-  // and entries are recorded only after a successful kill.
+  // widget extension; PosterBoard/SpringBoard immediately respawns Poster/Wallpaper extensions
+  // and recompiles wallpaper shaders), so throttle repeat kills per path: 20 s for ordinary
+  // victims, and 120 s (60 s under severe pressure) for Poster/Wallpaper extensions to prevent
+  // 20 s kill/respawn storms on 8 GB hosts.
   constexpr int kCooldownCap = 512;
   constexpr int64_t kCooldownNs = 20000000000LL;
+  constexpr int64_t kPosterCooldownNs = 120000000000LL;
+  constexpr int64_t kPosterSevereCooldownNs = 60000000000LL;
   static struct {
     uint64_t hash;
-    int64_t at_ns;
+    int64_t until_ns;
   } shed[kCooldownCap];
   const int budget = severe ? 16 : 8;
   int killed = 0;
@@ -809,19 +815,24 @@ void shed_under_pressure() {
       bool recent = false;
       int free_slot = -1;
       for (int j = 0; j < kCooldownCap; ++j) {
-        if (shed[j].hash == vh && now - shed[j].at_ns < kCooldownNs) {
+        if (shed[j].hash == vh && now < shed[j].until_ns) {
           recent = true;
           break;
         }
-        if (free_slot < 0 && (shed[j].hash == 0 || now - shed[j].at_ns >= kCooldownNs))
+        if (free_slot < 0 && (shed[j].hash == 0 || now >= shed[j].until_ns))
           free_slot = j;
       }
       if (recent) continue;
       if (::kill(victims[i].host, SIGKILL) != 0) continue;
       ++killed;
+      const std::string_view vp(victims[i].path);
+      const bool is_poster = vp.find("Poster") != std::string_view::npos ||
+                             vp.find("Wallpaper") != std::string_view::npos;
+      const int64_t cooldown_ns =
+          is_poster ? (severe ? kPosterSevereCooldownNs : kPosterCooldownNs) : kCooldownNs;
       if (free_slot >= 0) {
         shed[free_slot].hash = vh;
-        shed[free_slot].at_ns = now;
+        shed[free_slot].until_ns = now + cooldown_ns;
       }
       logf("ikernel: jetsam: pid %d (%s, host %d) shed at memory level %d (available %ld of %ld kB)",
            victims[i].pid, victims[i].path, victims[i].host, g->mem_level.load(), avail_kb, total_kb);

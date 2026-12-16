@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // The host's part of each frame, timed against the panel's refresh for Android's performance
-// hints (APerformanceHint, API 33).
+// hints (APerformanceHint, API 33..36).
 //
 // A frame of the compositor's crosses this process in stages: its command buffers, which the
 // library takes from the guest, turns into Vulkan work and submits; their completion, which
@@ -16,56 +16,22 @@
 // swap (ikernel's SwapEnd) to the window's picture of it; for a present whose wait timed out, the
 // elapsed time until that timeout, which still tells ADPF that the frame stalled. Only confirmed
 // draws enter the logged swap-to-picture times. The target is three quarters of the
-// refresh period. After an idle gap the first report requests extra headroom (and notifies API
-// 36+ PowerHAL of both CPU and GPU workload increases via APerformanceHint_notifyWorkloadIncrease),
-// while the log keeps the measured time. A Pixel 11 Pro (PowerVR CXTP-48-1536) dragging its Home Screen
-// at 120 Hz showed 83 to 93 frames a second
-// with no session (--no-frame-hint) and 100 to 109 with one over this process's threads
-// (**measured** 2026-12-11, docs/gpu/powervr.md); one over a single stage's threads did little,
-// one of no thread of this process's (the GPU's headroom alone) nothing, and one over the
-// compositor's threads in the guest no more than this one.
+// refresh period. After an idle gap or a run of sparse updates the first active report requests
+// extra headroom (and notifies API 36+ PowerHAL of both CPU and GPU workload increases via
+// APerformanceHint_notifyWorkloadIncrease), while the log keeps the measured time.
 //
-// This is an ordinary session. Try every thread first, even on devices that advertise a
-// smaller limit for graphics pipeline sessions. Some devices refuse the full set (47 threads
-// on a OnePlus CPH2651) but accept the advertised count (5). After a refusal, try that count if
-// smaller, then halve down to one. Prefer the thread reporting the frame, then the window and
-// core translation/display threads (`reims-vgpu.wind`, `m2v-submit`, `m2v-complete`,
-// `gpu-service`, `display-link`), then frame-critical vGPU control/queue/lane/helper/surface
-// threads (`rvg-control`, `rvg-refresh`, `rvg-ring0-*`, `rvg-queue-*`, `rvg-lane-*`,
-// `rvg-helper`, `rvg-surfaces-*`),
-// then the host's own threads, then the library's background workers (its shader compile pool and
-// age timers): under a cap of five neither early-TID vGPU threads nor workers displace core frame
-// threads.
+// On Android 15+ (API 35) reportActualWorkDuration2 supplies CPU+GPU durations so vendor GPU
+// DVFS (such as MediaTek GED/FPSGO on Mali-G68) boosts offscreen Vulkan workloads; on Android
+// 16+ (API 36) createSessionUsingConfig marks the host session as a graphics pipeline.
 //
-// iOS's own threads carry the frame too, and on a phone's slower cores they are most of its time:
-// the compositor's render thread, and the main thread of the app the screen shows (SpringBoard
-// drawing Home), whose layout of a page as it begins to move took 60 to 130 ms on a Pixel 9
-// (Tensor G4), mostly on its middle cores at 0.6 to 2 GHz. ikernel names those threads
-// (kernel/gpu_link.h's kFrameThread): the thread that gives the compositor's swaps, and the main
-// thread of each process iOS spawned as an app, which XNU runs at user-interactive QoS. They go
-// in a second session, so that they displace none of this process's, with the same target and
-// reports: Android then holds SpringBoard's main thread at uclamp_min 722 and the render thread at
-// 480 while frames run long, where both had 0. Swipes across the Home Screen, App Library and
-// Control Center on the Pixel 9's 60 Hz panel missed 17.0% of refreshes against 17.7% before
-// (three boots against five, alternating, three runs a boot), fewer than the boot beside it each
-// time; the phone was charging and in a light skin-temperature throttle that held its middle
-// cores to 1.9 GHz (**measured** 2026-12-15).
+// iOS's own threads carry the frame too (kernel/gpu_link.h's kFrameThread): the compositor's
+// render thread, and the main thread of each process iOS spawned as an app. They go in a second
+// session with the same target and reports. On devices with a PowerHAL thread cap (e.g. 5
+// threads on MediaTek/Samsung), when the full guest set is refused we retain core compositor/
+// shell threads (`backboardd`, `SpringBoard`) plus the newest launched app threads up to the cap,
+// and notify PowerHAL immediately on app launch so CPU+GPU ramp up before the first app frame.
 //
-// Never hand over more than 32 ids, however many threads there are: a refusal is recoverable,
-// but one vendor's powerhal copies the ids into a 128-byte field (32 ids) without checking the
-// count first, and a session of 45 overflowed it into a host kernel panic (#983). Over 32 the
-// preferred order is tried truncated, and a refusal still falls back as below.
-//
-// Guest processes come and go with their threads. Scan at most once every two seconds and
-// retry only when the full set changes, including after a refusal. API 34 can update a live
-// session with setThreads. API 33 needs a new session.
-//
-// Some phones' power HALs have no hint sessions at all. Their service reports a preferred
-// update rate of -1 and refuses every session from every process, the foreground app's
-// included (a Galaxy S21 Ultra, SM-G998B, Android 15: `dumpsys performance_hint` shows
-// `HAL Support: false`; **measured** 2026-12-14). When a session is refused and that rate is
-// negative, log the reason once and stop. The check runs only after even a single thread is
-// refused. Do not scan threads again or ask for another session.
+// Never hand over more than 32 ids, however many threads there are (#983).
 #pragma once
 #include <dirent.h>
 #include <dlfcn.h>
@@ -94,12 +60,25 @@ class FrameHint {
   using MaxThreads = int (*)(void* manager);
   using NotifyWorkloadIncrease = int (*)(void* session, bool cpu, bool gpu, const char* debug_name);
   using PreferredRate = int64_t (*)(void* manager);
+  using ReportActual2 = int (*)(void* session, void* work_duration);
+  using WdCreate = void* (*)();
+  using WdRelease = void (*)(void* wd);
+  using WdSetI64 = void (*)(void* wd, int64_t val);
+  using CreateUsingConfig = int (*)(void* manager, void* config, void** session_out);
+  using CfgCreate = void* (*)();
+  using CfgRelease = void (*)(void* config);
+  using CfgSetTids = int (*)(void* config, const pid_t* tids, size_t size);
+  using CfgSetTarget = void (*)(void* config, int64_t target_ns);
+  using CfgSetBool = void (*)(void* config, bool enabled);
 
  public:
   // What a thread is, for the fallback ranking: the window that draws the frame, a core
   // translation/display thread, a frame-critical vGPU control/queue/lane/surface thread, the
   // host's other threads, and the library's background workers.
   enum class ThreadKind { kWindow, kFrame, kVgpu, kHost, kLibrary };
+
+  // Includes 30 Hz animation and excludes the idle Home Screen's ~100 ms updates.
+  static bool active_interval(int64_t gap_ns) { return gap_ns > 0 && gap_ns <= 50000000; }
 
   // Accept numbered workers and the unnumbered names proposed in #1802.
   static ThreadKind classify_comm(const char* comm) {
@@ -144,6 +123,12 @@ class FrameHint {
   // `say` writes a line of the host's log.
   explicit FrameHint(void (*say)(const char* fmt, ...)) : say_(say) { defaults(); }
 
+  ~FrameHint() {
+    if (session_ && seams_.close) seams_.close(session_);
+    if (guest_session_ && seams_.close) seams_.close(guest_session_);
+    if (work_duration_ && wd_release_) wd_release_(work_duration_);
+  }
+
   // A test's: the service and the process as `seams` gives them, with `manager` its own.
   FrameHint(void (*say)(const char* fmt, ...), const Seams& seams, void* manager)
       : say_(say), seams_(seams), manager_(manager) {
@@ -172,20 +157,31 @@ class FrameHint {
         seams_.update_target(guest_session_, effective_target) == 0)
       guest_target_ns_ = effective_target;
     int64_t reported_ns = actual_ns;
-    const bool resume = last_report_at_ >= 0 && now - last_report_at_ > kIdleGapNs;
+    // Detect both full idle gaps (> 250 ms) and transitions from sparse ~10 Hz Home Screen
+    // updates into active >= 20 Hz animation/touch/app-launch cadence.
+    const int64_t gap = last_report_at_ < 0 ? 0 : now - last_report_at_;
+    const bool active = active_interval(gap);
+    const bool resume = gap > kIdleGapNs ||
+        (active && sparse_since_ >= 0 && last_report_at_ - sparse_since_ > kIdleGapNs);
+    if (gap <= 0 || active || gap > kIdleGapNs || actual_ns > gap / 2)
+      sparse_since_ = -1;
+    else if (sparse_since_ < 0)
+      sparse_since_ = last_report_at_;
     if (resume) reported_ns = std::max(actual_ns, effective_target * 2);
     last_report_at_ = now;
+    const int64_t start_ts = std::max<int64_t>(1, now - actual_ns);
     for (void* session : {session_, guest_session_}) {
       if (!session) continue;
       if (resume && seams_.notify_workload_increase)
         seams_.notify_workload_increase(session, true, true, "idroid-resume");
-      seams_.report(session, reported_ns);
+      report_duration(session, start_ts, reported_ns);
     }
     note(now, actual_ns, drawn);
   }
 
-  // A thread of iOS's that carries the frame (kFrameThread): it joins the guest's session at the
-  // next frame reported. The latest kMaxSessionThreads named are kept.
+  // A thread of iOS's that carries the frame (kFrameThread): if sessions are already live,
+  // add it immediately and notify PowerHAL of an app-launch CPU+GPU workload increase so the
+  // launching app's main thread and Mali GPU boost before its first frame.
   void add_guest(int32_t tid) {
     char comm[64] = {};
     std::lock_guard<std::mutex> hold(lock_);
@@ -198,15 +194,38 @@ class FrameHint {
     guests_.push_back({tid, comm});
     if (guests_.size() > kMaxSessionThreads) guests_.erase(guests_.begin());
     guests_changed_ = true;
+    if (!unsupported_ && manager_ && (session_ || guest_session_)) {
+      update_guests();
+      if (seams_.notify_workload_increase) {
+        if (session_) seams_.notify_workload_increase(session_, true, true, "idroid-app-launch");
+        if (guest_session_)
+          seams_.notify_workload_increase(guest_session_, true, true, "idroid-app-launch");
+      }
+    }
   }
 
  private:
+  struct Guest {
+    int32_t tid;
+    std::string comm;  // as named: another name is another thread
+  };
   static constexpr int64_t kSecondNs = 1000000000;
   static constexpr int64_t kThreadRefreshNs = 2 * kSecondNs;
   static constexpr int64_t kIdleGapNs = 250000000;
   static constexpr size_t kTimes = 256;  // the frames of a second the summary's median is of
   // The most ids a session is ever handed (see the header): a vendor field of 128 bytes.
   static constexpr size_t kMaxSessionThreads = 32;
+
+  void report_duration(void* session, int64_t start_ts, int64_t reported_ns) {
+    if (work_duration_ && report2_) {
+      wd_set_start_(work_duration_, start_ts);
+      wd_set_total_(work_duration_, reported_ns);
+      wd_set_cpu_(work_duration_, reported_ns);
+      wd_set_gpu_(work_duration_, reported_ns);
+      if (report2_(session, work_duration_) == 0) return;
+    }
+    seams_.report(session, reported_ns);
+  }
 
   // What a test leaves out: the platform's own.
   void defaults() {
@@ -246,16 +265,17 @@ class FrameHint {
     return n > 0;
   }
 
-  // What `tid` is, from one comm read: `reims-vgpu.wind` draws the window; the translator's
-  // submit and completion threads and this host's service and display threads carry the frame;
-  // `reims-vgpu.graphics-*` control, refresh, ring0, queue, lane, and surface threads (shortened
-  // on Linux to `rvg-*` inside `thread_times.rs`) form their own tier below core frame threads so
-  // early TIDs cannot evict them on capped devices; the rest of the library's `rvg-*` /
-  // `reims-vgpu*` threads are background workers.
   static ThreadKind thread_kind(int32_t tid) {
     char comm[64] = {};
     if (!thread_comm(tid, comm)) return ThreadKind::kHost;
     return classify_comm(comm);
+  }
+
+  // Whether `comm` belongs to iOS's core compositor or Home shell, which should stay pinned in
+  // the guest ADPF session even under a tight PowerHAL thread cap (e.g. 5 threads).
+  static bool is_core_guest_comm(const std::string& comm) {
+    return comm.rfind("backboardd", 0) == 0 || comm.rfind("SpringBoard", 0) == 0 ||
+           comm.rfind("WindowServer", 0) == 0;
   }
 
   // Whether the hint service's functions and manager are here: looked up once.
@@ -277,6 +297,43 @@ class FrameHint {
         reinterpret_cast<MaxThreads>(dlsym(lib, "APerformanceHint_getMaxGraphicsPipelineThreadsCount"));
     seams_.notify_workload_increase = reinterpret_cast<NotifyWorkloadIncrease>(
         dlsym(lib, "APerformanceHint_notifyWorkloadIncrease"));
+    // Introduced in API 35: reports GPU work duration alongside CPU/total so vendor GPU DVFS
+    // (such as MediaTek GED/FPSGO on Mali-G68) boosts offscreen Vulkan workloads.
+    auto r2 = reinterpret_cast<ReportActual2>(dlsym(lib, "APerformanceHint_reportActualWorkDuration2"));
+    auto wc = reinterpret_cast<WdCreate>(dlsym(lib, "AWorkDuration_create"));
+    auto wr = reinterpret_cast<WdRelease>(dlsym(lib, "AWorkDuration_release"));
+    auto ws = reinterpret_cast<WdSetI64>(dlsym(lib, "AWorkDuration_setWorkPeriodStartTimestampNanos"));
+    auto wt = reinterpret_cast<WdSetI64>(dlsym(lib, "AWorkDuration_setActualTotalDurationNanos"));
+    auto wcpu = reinterpret_cast<WdSetI64>(dlsym(lib, "AWorkDuration_setActualCpuDurationNanos"));
+    auto wgpu = reinterpret_cast<WdSetI64>(dlsym(lib, "AWorkDuration_setActualGpuDurationNanos"));
+    if (r2 && wc && ws && wt && wcpu && wgpu) {
+      work_duration_ = wc();
+      if (work_duration_) {
+        report2_ = r2;
+        wd_release_ = wr;
+        wd_set_start_ = ws;
+        wd_set_total_ = wt;
+        wd_set_cpu_ = wcpu;
+        wd_set_gpu_ = wgpu;
+        say_("the frame hint: using API 35 reportActualWorkDuration2 (CPU+GPU)");
+      }
+    }
+    // Introduced in API 36: graphics pipeline session config so vendor PowerHAL / GPU DVFS
+    // treats offscreen Vulkan host sessions as graphics pipelines.
+    auto cuc = reinterpret_cast<CreateUsingConfig>(dlsym(lib, "APerformanceHint_createSessionUsingConfig"));
+    auto cc = reinterpret_cast<CfgCreate>(dlsym(lib, "ASessionCreationConfig_create"));
+    auto cr = reinterpret_cast<CfgRelease>(dlsym(lib, "ASessionCreationConfig_release"));
+    auto ct = reinterpret_cast<CfgSetTids>(dlsym(lib, "ASessionCreationConfig_setTids"));
+    auto cd = reinterpret_cast<CfgSetTarget>(dlsym(lib, "ASessionCreationConfig_setTargetWorkDurationNanos"));
+    auto cg = reinterpret_cast<CfgSetBool>(dlsym(lib, "ASessionCreationConfig_setGraphicsPipeline"));
+    if (cuc && cc && cr && ct && cd && cg) {
+      create_using_config_ = cuc;
+      cfg_create_ = cc;
+      cfg_release_ = cr;
+      cfg_set_tids_ = ct;
+      cfg_set_target_ = cd;
+      cfg_set_gfx_ = cg;
+    }
     if (!get_manager || !seams_.create || !seams_.update_target || !seams_.report || !seams_.close) {
       say_("the frame hint: this Android has no performance hints");
       return false;
@@ -355,8 +412,31 @@ class FrameHint {
     if (session_) {
       if (seams_.set_threads(session_, want.data(), count) != 0) return false;
     } else {
-      session_ = seams_.create(manager_, want.data(), count, target_ns_ ? target_ns_ : kSecondNs / 60);
-      if (!session_) return false;
+      const int64_t init_target = target_ns_ ? target_ns_ : kSecondNs / 60;
+      if (create_using_config_ && !gfx_failed_) {
+        void* cfg = cfg_create_();
+        if (cfg) {
+          const int r1 = cfg_set_tids_(cfg, want.data(), count);
+          cfg_set_target_(cfg, init_target);
+          cfg_set_gfx_(cfg, true);
+          void* out = nullptr;
+          const int r4 = (r1 == 0) ? create_using_config_(manager_, cfg, &out) : -1;
+          cfg_release_(cfg);
+          if (r4 == 0 && out) {
+            session_ = out;
+            graphics_pipeline_ = true;
+            say_("the frame hint: created API 36 graphics pipeline session (%zu threads)", count);
+          } else {
+            gfx_failed_ = true;
+            say_("the frame hint: API 36 graphics pipeline session failed (r1=%d,r4=%d), falling back",
+                 r1, r4);
+          }
+        }
+      }
+      if (!session_) {
+        session_ = seams_.create(manager_, want.data(), count, init_target);
+        if (!session_) return false;
+      }
     }
     tids_.assign(want.begin(), want.begin() + count);
     std::sort(tids_.begin(), tids_.end());
@@ -371,18 +451,30 @@ class FrameHint {
     if (all.empty() || all == all_) return;
     all_ = std::move(all);
     if (session_ && all_ == tids_) return;
-    if (session_ && !seams_.set_threads) {
-      seams_.close(session_);
-      session_ = nullptr;
-    }
 
     size_t n = all_.size();
     std::vector<int32_t> ranked;
-    if (n > kMaxSessionThreads) {
+    // API 36 graphics-pipeline sessions enforce platform_limit() (e.g. 5 threads on MediaTek).
+    const size_t gfx_cap =
+        (create_using_config_ && !gfx_failed_) || graphics_pipeline_ ? platform_limit() : 0;
+    const size_t limit = gfx_cap > 0 && gfx_cap < kMaxSessionThreads ? gfx_cap : kMaxSessionThreads;
+    if (n > limit) {
       ranked = preferred();
-      n = kMaxSessionThreads;
-      if (try_threads(ranked, n)) return;
-    } else if (try_threads(all_, n)) return;
+      n = limit;
+      // Avoid a Binder call or session rebuild when a transient background worker changed the
+      // census without changing any of the top-ranked graphics-pipeline session members.
+      if (graphics_pipeline_ && session_ && tids_.size() == n &&
+          std::all_of(ranked.begin(), ranked.begin() + n, [this](int32_t id) {
+            return std::binary_search(tids_.begin(), tids_.end(), id);
+          }))
+        return;
+    }
+    if (session_ && !seams_.set_threads) {
+      seams_.close(session_);
+      session_ = nullptr;
+      graphics_pipeline_ = false;
+    }
+    if (try_threads(ranked.empty() ? all_ : ranked, n)) return;
     const size_t first = n;  // the largest count actually handed over, for the refusal line
     if (n > 1) {
       if (ranked.empty()) ranked = preferred();
@@ -410,39 +502,79 @@ class FrameHint {
     return true;
   }
 
+  // Choose `count` guest threads when capped: keep core compositor/shell threads (`backboardd`,
+  // `SpringBoard`) first, then the most recently launched app threads so newly opened apps get
+  // ADPF boost instead of being evicted by older background apps.
+  std::vector<int32_t> select_guests(const std::vector<Guest>& live, size_t count) const {
+    if (count >= live.size()) {
+      std::vector<int32_t> all;
+      all.reserve(live.size());
+      for (const Guest& g : live) all.push_back(g.tid);
+      return all;
+    }
+    std::vector<int32_t> chosen;
+    chosen.reserve(count);
+    // Keep core compositor/shell threads first (newest if multiple exist), up to count.
+    for (auto it = live.rbegin(); it != live.rend() && chosen.size() < count; ++it) {
+      if (is_core_guest_comm(it->comm)) chosen.push_back(it->tid);
+    }
+    // Fill remaining slots with the newest non-core app threads.
+    for (auto it = live.rbegin(); it != live.rend() && chosen.size() < count; ++it) {
+      if (!is_core_guest_comm(it->comm)) chosen.push_back(it->tid);
+    }
+    return chosen;
+  }
+
+  bool try_guest_set(std::vector<int32_t> take) {
+    std::sort(take.begin(), take.end());
+    if (take == guest_tids_) {
+      guest_refused_ = false;
+      return true;
+    }
+    if (guest_session_ && seams_.set_threads) {
+      if (seams_.set_threads(guest_session_, take.data(), take.size()) != 0) return false;
+      guest_tids_ = std::move(take);
+      guest_refused_ = false;
+      say_("the frame hint: a session of iOS's %zu threads", guest_tids_.size());
+      return true;
+    }
+    return false;
+  }
+
   // The guest's session over the threads iOS named that still stand (add_guest): one whose name
-  // changed is gone, its id perhaps another thread's. A refused change leaves the session as it
-  // was; a refused first session is tried with the latest named half, down to one.
+  // changed is gone, its id perhaps another thread's. When the full set is refused (e.g. a
+  // PowerHAL cap of 5 threads), fall back to platform_limit() then halve down to one while
+  // keeping core compositor/shell threads and the newest launched apps in the session.
   void update_guests() {
     guests_changed_ = false;
-    std::vector<int32_t> named;  // oldest first
+    std::vector<Guest> live;
     for (auto it = guests_.begin(); it != guests_.end();) {
       char comm[64] = {};
       if (!seams_.guest_comm(it->tid, comm) || it->comm != comm) {
         it = guests_.erase(it);
         continue;
       }
-      named.push_back(it->tid);
+      live.push_back(*it);
       ++it;
     }
-    std::vector<int32_t> want = named;
-    std::sort(want.begin(), want.end());
-    if (want == guest_tids_) return;
-    if (want.empty()) {
+    if (live.empty()) {
       if (guest_session_) seams_.close(guest_session_);
       guest_session_ = nullptr;
       guest_tids_.clear();
       return;
     }
+    const size_t cap = platform_limit();
     if (guest_session_ && seams_.set_threads) {
-      if (seams_.set_threads(guest_session_, want.data(), want.size()) != 0) {
-        if (!guest_refused_) say_("the frame hint: iOS's %zu threads were refused", want.size());
-        guest_refused_ = true;
-        return;
+      // Try full set first, then platform cap, then halve down to 1 so newly launched apps
+      // replace older apps instead of leaving the session stuck when over cap.
+      size_t n = live.size();
+      if (try_guest_set(select_guests(live, n))) return;
+      while (n > 1) {
+        n = cap && cap < n ? cap : (n + 1) / 2;
+        if (try_guest_set(select_guests(live, n))) return;
       }
-      guest_tids_ = want;
-      guest_refused_ = false;
-      say_("the frame hint: a session of iOS's %zu threads", want.size());
+      if (!guest_refused_) say_("the frame hint: iOS's %zu threads were refused", live.size());
+      guest_refused_ = true;
       return;
     }
     if (guest_session_) {
@@ -451,21 +583,21 @@ class FrameHint {
       guest_tids_.clear();
     }
     const int64_t target = guest_target_ns_ ? guest_target_ns_ : target_ns_ ? target_ns_ : kSecondNs / 60;
-    for (size_t n = named.size(); n > 0; n = n > 1 ? (n + 1) / 2 : 0) {
-      std::vector<int32_t> take(named.end() - static_cast<std::ptrdiff_t>(n), named.end());
+    for (size_t n = live.size(); n > 0; ) {
+      std::vector<int32_t> take = select_guests(live, n);
       guest_session_ = seams_.create(manager_, take.data(), take.size(), target);
-      if (!guest_session_) {
-        if (n == 1) break;
-        continue;
+      if (guest_session_) {
+        std::sort(take.begin(), take.end());
+        guest_tids_ = std::move(take);
+        guest_target_ns_ = target;
+        guest_refused_ = false;
+        say_("the frame hint: a session of iOS's %zu threads", guest_tids_.size());
+        return;
       }
-      std::sort(take.begin(), take.end());
-      guest_tids_ = take;
-      guest_target_ns_ = target;
-      guest_refused_ = false;
-      say_("the frame hint: a session of iOS's %zu threads", take.size());
-      return;
+      if (n == 1) break;
+      n = cap && cap < n ? cap : (n + 1) / 2;
     }
-    if (!guest_refused_) say_("the frame hint: iOS's %zu threads were refused", named.size());
+    if (!guest_refused_) say_("the frame hint: iOS's %zu threads were refused", live.size());
     guest_refused_ = true;
   }
 
@@ -512,11 +644,22 @@ class FrameHint {
   bool unsupported_ = false;  // the power HAL has no hint sessions: nothing more is tried
   void* manager_ = nullptr;
   void* session_ = nullptr;
+  void* work_duration_ = nullptr;
+  ReportActual2 report2_ = nullptr;
+  WdRelease wd_release_ = nullptr;
+  WdSetI64 wd_set_start_ = nullptr;
+  WdSetI64 wd_set_total_ = nullptr;
+  WdSetI64 wd_set_cpu_ = nullptr;
+  WdSetI64 wd_set_gpu_ = nullptr;
+  CreateUsingConfig create_using_config_ = nullptr;
+  CfgCreate cfg_create_ = nullptr;
+  CfgRelease cfg_release_ = nullptr;
+  CfgSetTids cfg_set_tids_ = nullptr;
+  CfgSetTarget cfg_set_target_ = nullptr;
+  CfgSetBool cfg_set_gfx_ = nullptr;
+  bool graphics_pipeline_ = false;
+  bool gfx_failed_ = false;
   std::vector<int32_t> tids_;  // the session's, sorted
-  struct Guest {
-    int32_t tid;
-    std::string comm;  // as named: another name is another thread
-  };
   std::vector<Guest> guests_;        // iOS's threads that carry the frame, oldest named first
   bool guests_changed_ = false;      // named since the guest's session was last brought up to date
   void* guest_session_ = nullptr;    // the session over them
@@ -526,6 +669,7 @@ class FrameHint {
   std::vector<int32_t> all_;   // this process's, as last read
   int64_t threads_at_ = -1;     // when they were last read
   int64_t last_report_at_ = -1;
+  int64_t sparse_since_ = -1;
   int64_t target_ns_ = 0;
   int64_t since_ = 0;
   std::vector<int64_t> times_;

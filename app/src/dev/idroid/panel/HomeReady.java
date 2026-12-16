@@ -34,7 +34,6 @@ final class HomeReady {
     }
 
     private final File dir;
-    private final File home;
     private final PanelView panel;
     private final GuestShare share;
     private final Runnable onHomeReady;
@@ -47,7 +46,6 @@ final class HomeReady {
 
     HomeReady(Context c, PanelView panel, GuestShare share, Runnable onHomeReady) {
         this.dir = dir(c);
-        this.home = Kernel.home(c);
         this.panel = panel;
         this.share = share;
         this.onHomeReady = onHomeReady;
@@ -81,7 +79,6 @@ final class HomeReady {
         long stamp = ready ? f.lastModified() : 0L;
         panel.onReady(ready, stamp);
         if (ready) {
-            Gpu.fullLanded(home);  // a full-GPU trial that lands is kept
             share.start();
             if (stamp != lastNotifiedStamp) {
                 lastNotifiedStamp = stamp;

@@ -51,3 +51,6 @@ Wake-command-buffer-waiters-at-their-requested-miles.patch
 Runtime-reuse-stack-arrays-for-input-attachment-desc.patch
 Runtime-share-barriers-and-merge-adjacent-same-value.patch
 Runtime-honour-scissor-bounds-for-final-scratch-disc.patch
+Runtime-cache-heap_image_requirements-per-TextureDes.patch
+Runtime-skip-duplicate-pass-start-ALL_COMMANDS-barri.patch
+Runtime-fragment-scoped-PassHomeBarriers-with-full-s.patch

@@ -165,6 +165,9 @@ final class Gpu {
                 if (!hasMacBundle) return Collections.emptyList();
             }
             invalidateStaleCache(c, dir, host, bundleDst);
+            // Clear any legacy trial/ban markers left by earlier builds so small-floor
+            // GPUs (e.g. Mali-G68) are never permanently locked to Probe.APPS.
+            clearLegacyFullMarkers(home);
             // Inspect the previous boot's log before clearing it (preferTurnip).
             List<Attempt> order = attempts(c, home, device);
             log.delete();
@@ -199,13 +202,6 @@ final class Gpu {
                 if (listens(p, log, from, SOCKET)) {
                     Log.i(TAG, "the GPU's host is up (" + a.name() + ", " + a.probe + ")");
                     remember(c, home, a, !timedOut);
-                    synchronized (Kernel.class) {
-                        activeFull = 0;
-                    }
-                    // A new full-GPU rung is a trial: the next boot reads this file to
-                    // tell whether its Home Screen ever came up.
-                    if (device == Device.PHONE && a.probe == Probe.YES && a.small)
-                        fullTry(c, home, a.full ? 2 : 1);
                     if (device == Device.PHONE || device == Device.PAD) {
                         try {
                             File root = new File(home, "root");
@@ -280,6 +276,7 @@ final class Gpu {
         File host = new File(c.getApplicationInfo().nativeLibraryDir, HOST);
         if (!host.exists()) return Probe.NO_HOST;
         File home = Kernel.home(c);
+        clearLegacyFullMarkers(home);
         File dir = new File(home, "gpu"), log = new File(home, "gpu-probe.log");
         new File(dir, "tmp").mkdirs();
         log.delete();
@@ -355,7 +352,7 @@ final class Gpu {
         boolean shim = new File(c.getApplicationInfo().nativeLibraryDir, SHIM).isFile();
         boolean appsOnly = device != Device.MAC && new File(home, "gpu-apps-only").exists();
         List<Attempt> order = attempts(device, drivers(c, home), shim, appsOnly,
-                fullFailed(c, home), cpuAllowed(c, home));
+                cpuAllowed(c, home));
         if (home != null)
             promoteRemembered(order, Kernel.lines(new File(home, DRIVER)), stamp(c));
         return order;
@@ -376,80 +373,30 @@ final class Gpu {
     }
 
     /**
-     * The trial of a new full-GPU rung: `gpu-full-try` holds the level (2 = everything on
-     * GPU, 1 = the compositor on the GPU) the running boot chose, stamped. HomeReady
-     * deletes it where its Home Screen comes up. A boot that ends without one leaves it,
-     * and the next boot's fullFailed() reads it as a failure and lowers `gpu-full-failed`,
-     * the level above which nothing is tried again until the package or the system changes
-     * (a new stamp) or the files are deleted. Two files: a rung that lands does not lift
-     * the ban of a higher rung that did not.
+     * Legacy trial/ban markers written by earlier builds (`gpu-full-try` / `gpu-full-failed`).
+     * A settings change or restart before HomeReady cleared `gpu-full-try` permanently locked
+     * small-floor GPUs (e.g. Mali-G68) to `Probe.APPS` (`--gpu-not backboardd`, breaking
+     * compositor GPU rendering and Liquid Glass). Remove any stale markers on boot/probe.
      */
     private static final String FULL_TRY = "gpu-full-try";
     private static final String FULL_FAILED = "gpu-full-failed";
 
-    static void fullTry(Context c, File home, int level) {
-        String record = level + "\n" + stamp(c) + "\n";
-        try (OutputStream out = new FileOutputStream(new File(home, FULL_TRY))) {
-            out.write(record.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-        } catch (IOException e) {
-            Log.w(TAG, "cannot record the full-GPU trial", e);
-        }
-        synchronized (Kernel.class) {
-            activeFull = level;
-        }
-    }
-
-    /** The Home Screen of a full-GPU trial is up: the rung it tried is good. */
-    static void fullLanded(File home) {
-        synchronized (Kernel.class) {
-            if (activeFull == 0) return;
-            activeFull = 0;
-        }
+    static void clearLegacyFullMarkers(File home) {
+        if (home == null) return;
         new File(home, FULL_TRY).delete();
-    }
-
-    private static int activeFull; // guarded by Kernel.class: the level this boot tried
-
-    /** The level above which no full-GPU rung is tried, or 0 where every rung may be. */
-    static int fullFailed(Context c, File home) {
-        int banned = level(new File(home, FULL_FAILED), c);
-        File trying = new File(home, FULL_TRY);
-        int missed = level(trying, c);
-        trying.delete();
-        if (missed == 0) return banned;
-        if (banned == 0 || missed < banned) {
-            String record = missed + "\n" + stamp(c) + "\n";
-            try (OutputStream out = new FileOutputStream(new File(home, FULL_FAILED))) {
-                out.write(record.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-            } catch (IOException e) {
-                Log.w(TAG, "cannot record the full-GPU failure", e);
-            }
-            return missed;
-        }
-        return banned;
-    }
-
-    /** A record's level where it is this package and system's, else 0. */
-    private static int level(File record, Context c) {
-        List<String> saved = Kernel.lines(record);
-        if (saved.size() < 2 || !stamp(c).equals(saved.get(1))) return 0;
-        try {
-            return Integer.parseInt(saved.get(0).trim());
-        } catch (NumberFormatException ignored) {
-            return 0;
-        }
+        new File(home, FULL_FAILED).delete();
     }
 
     /** Without the attempts that leave iOS drawn on the CPU (a host for the wallpapers alone), unless allowed. */
     static List<Attempt> attempts(Device device, List<Driver> drivers, boolean shim,
-            boolean appsOnly, int fullFailed, boolean cpu) {
-        List<Attempt> order = attempts(device, drivers, shim, appsOnly, fullFailed);
+            boolean appsOnly, boolean cpu) {
+        List<Attempt> order = attempts(device, drivers, shim, appsOnly);
         if (!cpu) order.removeIf(a -> a.probe.cpuRendering());
         return order;
     }
 
     static List<Attempt> attempts(Device device, List<Driver> drivers, boolean shim,
-            boolean appsOnly, int fullFailed) {
+            boolean appsOnly) {
         List<Attempt> order = new ArrayList<>();
         for (Driver driver : drivers) {
             Probe mode = driver == Driver.PANVK ? Probe.EXPERIMENTAL : Probe.YES;
@@ -457,17 +404,15 @@ final class Gpu {
         }
         // The small floor once could not promise the iOS compositor's blends, so a phone
         // kept the compositor on the CPU (Probe.APPS). The blends now have shader fallbacks
-        // at the small floor, so a phone tries the compositor on the GPU with RenderBox kept
-        // on the CPU (`RB_DISABLE_GPU=1`) before the settled apps-on-GPU boot. Keeping
-        // RenderBox on the CPU avoids its 40+ unsupported pipeline refusals and transparent
+        // at the small floor, so a phone runs the compositor on the GPU with RenderBox kept
+        // on the CPU (`RB_DISABLE_GPU=1`) unless the user explicitly created `gpu-apps-only`.
+        // Keeping RenderBox on the CPU avoids unsupported pipeline refusals and transparent
         // icon flatten faults on small-floor GPUs while keeping 100% of CoreAnimation
         // compositing, blurs, backdrops, wallpapers, and Metal apps on the GPU.
-        // Each new rung is tried once per package and system (gpu-full-try): one that boots
-        // without its Home Screen lands is not tried again (`fullFailed == 1` skips Probe.YES).
         // A phone tries the adapterless attempts before the adapter (gpu/host/vulkan_adapt.h:
         // it is for drivers below Vulkan 1.3), both before settling for a services-only boot.
         if (device == Device.PHONE) {
-            if (fullFailed == 0 || 1 < fullFailed)
+            if (!appsOnly)
                 order.add(new Attempt(Driver.SYSTEM, true, false, Probe.YES));
             order.add(new Attempt(Driver.SYSTEM, true, false, Probe.APPS));
             if (shim) order.add(new Attempt(Driver.SYSTEM, true, true, Probe.APPS));

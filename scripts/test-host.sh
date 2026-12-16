@@ -54,6 +54,7 @@ HOST_TESTS="
   semtest
   codesigntest
   sysctltest
+  blockreclaimtest
   framehinttest
   framepacetest
   gpulocktest
@@ -172,6 +173,7 @@ if [ -x "$CXX" ]; then
   link_test signtest       tests/host/signtest.cpp
   link_test codesigntest   tests/host/codesigntest.cpp
   link_test sysctltest     tests/host/sysctltest.cpp
+  link_test blockreclaimtest tests/host/blockreclaimtest.cpp
   link_test framehinttest  tests/host/framehinttest.cpp -ldl
   link_test framepacetest  tests/host/framepacetest.cpp
   link_test gpulocktest    tests/host/gpulocktest.cpp kernel/gpu.cpp
@@ -264,6 +266,10 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/sysctltest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/sysctltest.cpp -o build/host/sysctltest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/blockreclaimtest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    tests/host/blockreclaimtest.cpp -o build/host/blockreclaimtest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/framehinttest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
