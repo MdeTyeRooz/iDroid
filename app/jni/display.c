@@ -592,10 +592,13 @@ static void on_commit(void* context, ASurfaceTransactionStats* stats) {
 }
 
 // Leave buffer handles and acquire fences to recvmsg. Never discard the last frame.
+// A paced frame arrives as kDisplayFrameTime immediately followed by kDisplayFrame;
+// an id == 0 kDisplayFrame is a hide request rather than a newer picture.
 static int next_is_frame(int fd) {
   struct DisplayPacket next;
-  return recv(fd, &next, sizeof next, MSG_PEEK | MSG_DONTWAIT) == sizeof next &&
-         next.magic == kDisplayFrame;
+  if (recv(fd, &next, sizeof next, MSG_PEEK | MSG_DONTWAIT) != sizeof next) return 0;
+  if (next.magic == kDisplayFrameTime) return 1;
+  return next.magic == kDisplayFrame && (next.a != 0 || next.b != 0);
 }
 
 // Listener only. Neither the UI nor the release callbacks need to wait for a commit.
@@ -902,13 +905,16 @@ static void serve(int fd) {
         pthread_mutex_unlock(&g_lock);
         continue;
       }
-      // Its time, where one came ahead of it that the screen can still keep it to: one long
-      // past or far off is no refresh's.
+      // Its time, where one came ahead of it that the screen can still keep it to: one already
+      // past or too far off is no near refresh's. An already-due/late frame clears not_before_ns
+      // so SurfaceFlinger keeps latch-unsignaled active and backlog coalescing can skip stale
+      // frames instead of building multi-frame swap-to-picture latency spikes.
       int64_t t0 = mono_ns();
       int64_t not_before_ns = id && timed_ns && timed_seq == p.c ? timed_ns : 0;
-      if (not_before_ns < t0 - 1000000000LL || not_before_ns > t0 + 250000000LL) not_before_ns = 0;
+      const int late = not_before_ns > 0 && not_before_ns <= t0;
+      if (not_before_ns <= t0 || not_before_ns > t0 + 42000000LL) not_before_ns = 0;
       timed_ns = 0;
-      int skip = not_before_ns ? 0 : superseded(fd);
+      int skip = not_before_ns ? 0 : (superseded(fd) || (late && next_is_frame(fd)));
       t0 = mono_ns();
       pthread_mutex_lock(&g_lock);
       struct Buffer* b = NULL;

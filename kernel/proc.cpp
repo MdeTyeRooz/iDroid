@@ -136,6 +136,12 @@ struct Proc {
   uint64_t udp_rx_bytes, udp_tx_bytes, udp_rx_packets, udp_tx_packets;
 };
 
+struct JetsamCooldown {
+  uint64_t hash;
+  int64_t until_ns;
+};
+constexpr int kJetsamCooldownCap = 256;
+
 struct Table {
   Transfers transfers;
   shm::Lock lock;
@@ -144,6 +150,8 @@ struct Table {
   int32_t next_pid;
   std::atomic<int32_t> mem_level;  // host memory pressure for every guest process (in the arena,
                                    // so forks and other processes read pid 1's live value)
+  std::atomic<int64_t> jetsam_last_ns;  // cross-process rate limit for shed_under_pressure()
+  JetsamCooldown jetsam_shed[kJetsamCooldownCap];  // cross-process cooldown table, guarded by lock
   Proc procs[kMaxProcs];  // a slot stays taken until the process is reaped
 };
 
@@ -760,16 +768,17 @@ bool should_shed_tier0(long total_kb, long avail_kb, long swap_total_kb, long sw
 namespace {
 
 void shed_under_pressure() {
-  static std::atomic<int64_t> last_ns{0};
+  if (!g) return;
   const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
                           std::chrono::steady_clock::now().time_since_epoch())
                           .count();
-  // Claim this second's look only when actually taking it: poll_children runs on every
-  // process event, and stamping the time on every call would push the next look out forever
-  // exactly while events churn.
-  int64_t last = last_ns.load();
+  // Claim this second's look across every forked guest process via the shared arena:
+  // poll_children runs on every process event in launchd/SpringBoard/PosterBoard/chronod,
+  // and a process-local static lets separate processes bypass both the 1 Hz gate and the
+  // per-path cooldown table.
+  int64_t last = g->jetsam_last_ns.load(std::memory_order_relaxed);
   if (now - last < 1000000000LL) return;
-  if (!last_ns.compare_exchange_strong(last, now)) return;
+  if (!g->jetsam_last_ns.compare_exchange_strong(last, now, std::memory_order_acq_rel)) return;
 
   long total_kb = 0, avail_kb = 0, swap_total_kb = 0, swap_free_kb = 0;
   int seen = 0;
@@ -788,14 +797,14 @@ void shed_under_pressure() {
   if (pct < 0) pct = 0;
   if (pct > 100) pct = 100;
 
-  // On Android hosts with large ZRAM (8-16 GB), kswapd compresses anonymous guest pages into
-  // swap so MemAvailable stays near 18-25% even while dozens of idle widget/poster .appex
-  // extensions accumulate gigabytes of VmSwap and thrash CPU. Count live restartable
-  // widget/poster/wallpaper .appex processes when pct < 35 so early shedding and
-  // vm.memory_pressure engage before LMK/kswapd saturation, while keeping interactive
-  // extensions (e.g. Share.appex, Folder.appex) untouched until pct < 12 and WebKit/daemons
-  // strictly gated on severe (pct < 6). With less host memory shed_levels() sheds the
-  // on-demand ones whatever their number from 1.2 GB, and WebKit/daemons from 600 MB.
+  // On Android hosts with large ZRAM / RAM Plus (8-16 GB), kswapd compresses anonymous guest
+  // pages into swap so MemAvailable stays near 18-25% even while dozens of idle widget .appex
+  // extensions accumulate VmSwap. Count live restartable widget/poster/wallpaper .appex
+  // processes when pct < 35 so early shedding engages before LMK/kswapd saturation, while
+  // keeping interactive extensions (e.g. Share.appex, Folder.appex) untouched until pct < 12,
+  // Poster/Wallpaper UI extensions shielded until real pressure (< 900 MiB or severe) so Lock
+  // Screen / Notification Center does not enter kill/respawn/shader-recompile loops, and
+  // WebKit/daemons strictly gated on severe (pct < 6).
   const ShedLevels levels = shed_levels(total_kb);
   int early_appex = 0;
   if (pct >= levels.ondemand_pct && pct < 35) {
@@ -806,9 +815,17 @@ void shed_under_pressure() {
     }
   }
   const bool shed_tier0 = should_shed_tier0(total_kb, avail_kb, swap_total_kb, swap_free_kb, early_appex);
-  g->mem_level = static_cast<int32_t>(shed_tier0 && pct >= 20 ? 20 : pct);
+  // While ample headroom (>= 1.4 GiB MemAvailable) remains and we only entered early swap-based
+  // widget pruning, report the true pct rather than clamping mem_level to 20 so SpringBoard and
+  // CoreAnimation do not flush Notification Center / Lock Screen layer caches.
+  const bool ample_headroom = pct >= levels.ondemand_pct && avail_kb >= 1400L * 1024;
+  g->mem_level = static_cast<int32_t>(shed_tier0 && !ample_headroom && pct >= 20 ? 20 : pct);
   if (!shed_tier0) return;
   const bool severe = pct < levels.severe_pct;
+  // Shield Lock Screen / Notification Center Poster and Wallpaper extensions unless memory
+  // pressure is genuinely tight (< 900 MiB available or severe): killing them at 1.2-2.0 GiB
+  // free saves nothing because PosterBoard/SpringBoard immediately respawns and recompiles them.
+  const bool keep_posters = !severe && avail_kb >= 900L * 1024;
 
   struct Victim {
     int32_t pid;
@@ -824,6 +841,12 @@ void shed_under_pressure() {
       if (!p.used || p.exited || p.host_pid <= 0 || p.pid == 1) continue;
       const int tier = shed_tier(p.path, pct, levels);
       if (tier < 0) continue;
+      if (keep_posters) {
+        const std::string_view gp(p.path);
+        if (gp.find("Poster") != std::string_view::npos ||
+            gp.find("Wallpaper") != std::string_view::npos)
+          continue;
+      }
       victims[n].pid = p.pid;
       victims[n].host = p.host_pid;
       victims[n].tier = tier;
@@ -831,20 +854,15 @@ void shed_under_pressure() {
       ++n;
     }
   }
-  // A batch a tick, lowest tier first. Shed processes come back (chronod respawns a shed
-  // widget extension; PosterBoard/SpringBoard immediately respawns Poster/Wallpaper extensions
-  // and recompiles wallpaper shaders), so throttle repeat kills per path: 20 s for ordinary
-  // victims, and 120 s (60 s under severe pressure) for Poster/Wallpaper extensions to prevent
-  // 20 s kill/respawn storms on 8 GB hosts.
-  constexpr int kCooldownCap = 512;
+  // A batch a tick, lowest tier first. Cooldown state lives in the shared arena (g->jetsam_shed)
+  // so launchd/SpringBoard/PosterBoard/chronod cannot defeat throttling across forks: 20 s for
+  // ordinary victims (60 s during ample-headroom swap pruning), and 120 s (60 s under severe
+  // pressure) for Poster/Wallpaper extensions.
   constexpr int64_t kCooldownNs = 20000000000LL;
+  constexpr int64_t kAmpleCooldownNs = 60000000000LL;
   constexpr int64_t kPosterCooldownNs = 120000000000LL;
   constexpr int64_t kPosterSevereCooldownNs = 60000000000LL;
-  static struct {
-    uint64_t hash;
-    int64_t until_ns;
-  } shed[kCooldownCap];
-  const int budget = severe ? 16 : 8;
+  const int budget = severe ? 16 : (ample_headroom ? 4 : 8);
   int killed = 0;
   for (int tier = 0; tier <= 1 && killed < budget; ++tier) {
     for (int i = 0; i < n && killed < budget; ++i) {
@@ -855,28 +873,36 @@ void shed_under_pressure() {
         vh *= 1099511628211ull;
       }
       if (vh == 0) vh = 1;
-      bool recent = false;
-      int free_slot = -1;
-      for (int j = 0; j < kCooldownCap; ++j) {
-        if (shed[j].hash == vh && now < shed[j].until_ns) {
-          recent = true;
-          break;
-        }
-        if (free_slot < 0 && (shed[j].hash == 0 || now >= shed[j].until_ns))
-          free_slot = j;
-      }
-      if (recent) continue;
-      if (::kill(victims[i].host, SIGKILL) != 0) continue;
-      ++killed;
       const std::string_view vp(victims[i].path);
       const bool is_poster = vp.find("Poster") != std::string_view::npos ||
                              vp.find("Wallpaper") != std::string_view::npos;
       const int64_t cooldown_ns =
-          is_poster ? (severe ? kPosterSevereCooldownNs : kPosterCooldownNs) : kCooldownNs;
-      if (free_slot >= 0) {
-        shed[free_slot].hash = vh;
-        shed[free_slot].until_ns = now + cooldown_ns;
+          is_poster ? (severe ? kPosterSevereCooldownNs : kPosterCooldownNs)
+                    : (ample_headroom ? kAmpleCooldownNs : kCooldownNs);
+      bool recent = false;
+      {
+        shm::Hold h(g->lock);
+        int free_slot = -1;
+        int oldest_slot = 0;
+        for (int j = 0; j < kJetsamCooldownCap; ++j) {
+          if (g->jetsam_shed[j].hash == vh && now < g->jetsam_shed[j].until_ns) {
+            recent = true;
+            break;
+          }
+          if (free_slot < 0 && (g->jetsam_shed[j].hash == 0 || now >= g->jetsam_shed[j].until_ns))
+            free_slot = j;
+          if (g->jetsam_shed[j].until_ns < g->jetsam_shed[oldest_slot].until_ns)
+            oldest_slot = j;
+        }
+        if (!recent) {
+          int slot = free_slot >= 0 ? free_slot : oldest_slot;
+          g->jetsam_shed[slot].hash = vh;
+          g->jetsam_shed[slot].until_ns = now + cooldown_ns;
+        }
       }
+      if (recent) continue;
+      if (::kill(victims[i].host, SIGKILL) != 0) continue;
+      ++killed;
       logf("ikernel: jetsam: pid %d (%s, host %d) shed at memory level %d (available %ld of %ld kB)",
            victims[i].pid, victims[i].path, victims[i].host, g->mem_level.load(), avail_kb, total_kb);
     }

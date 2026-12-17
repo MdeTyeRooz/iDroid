@@ -196,7 +196,10 @@ class FrameHint {
     guests_changed_ = true;
     if (!unsupported_ && manager_ && (session_ || guest_session_)) {
       update_guests();
-      if (seams_.notify_workload_increase) {
+      const int64_t now = seams_.now();
+      if (seams_.notify_workload_increase &&
+          (last_launch_boost_at_ < 0 || now - last_launch_boost_at_ >= kIdleGapNs)) {
+        last_launch_boost_at_ = now;
         if (session_) seams_.notify_workload_increase(session_, true, true, "idroid-app-launch");
         if (guest_session_)
           seams_.notify_workload_increase(guest_session_, true, true, "idroid-app-launch");
@@ -564,10 +567,15 @@ class FrameHint {
       return;
     }
     const size_t cap = platform_limit();
+    // Respect platform_limit() proactively (e.g. 5 threads on MediaTek/Samsung) even when a
+    // non-graphics createSession would accept 20-30 threads: boosting dozens of idle background
+    // guest threads crowds scarce P-cores (2x A78 on MT6877) and causes setThreads Binder churn
+    // whenever background apps come and go, while keeping core compositor/shell threads plus the
+    // newest foreground apps preserves instant app-launch boosts.
+    const size_t limit = cap > 0 && cap < kMaxSessionThreads ? cap : kMaxSessionThreads;
+    const size_t initial = std::min(live.size(), limit);
     if (guest_session_ && seams_.set_threads) {
-      // Try full set first, then platform cap, then halve down to 1 so newly launched apps
-      // replace older apps instead of leaving the session stuck when over cap.
-      size_t n = live.size();
+      size_t n = initial;
       if (try_guest_set(select_guests(live, n))) return;
       while (n > 1) {
         n = cap && cap < n ? cap : (n + 1) / 2;
@@ -583,7 +591,7 @@ class FrameHint {
       guest_tids_.clear();
     }
     const int64_t target = guest_target_ns_ ? guest_target_ns_ : target_ns_ ? target_ns_ : kSecondNs / 60;
-    for (size_t n = live.size(); n > 0; ) {
+    for (size_t n = initial; n > 0; ) {
       std::vector<int32_t> take = select_guests(live, n);
       guest_session_ = seams_.create(manager_, take.data(), take.size(), target);
       if (guest_session_) {
@@ -669,6 +677,7 @@ class FrameHint {
   std::vector<int32_t> all_;   // this process's, as last read
   int64_t threads_at_ = -1;     // when they were last read
   int64_t last_report_at_ = -1;
+  int64_t last_launch_boost_at_ = -1;
   int64_t sparse_since_ = -1;
   int64_t target_ns_ = 0;
   int64_t since_ = 0;

@@ -261,7 +261,7 @@ class GpuPerf {
       Refusal refused;
       if (boost_tid(t.tid, -8, true, &refused)) {
         boosted_[t.tid] = t.comm;
-      } else if (refused.refused) {
+      } else if (refused.refused && refused.error != ESRCH) {
         note_refusal(t.tid, t.comm, refused);
       }
     }

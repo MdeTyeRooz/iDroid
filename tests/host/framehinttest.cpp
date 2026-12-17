@@ -532,17 +532,58 @@ void test_guest_capped_evicts_oldest_apps_and_boosts_launch() {
   hint.report(5000000, 8000000);
   check(fake.made.size() == 2 && fake.made[1] == std::vector<int32_t>({500, 501, 502, 503, 504}),
         "initial 5 guest threads fill the PowerHAL cap");
-  // Opening a 6th app must keep backboardd + SpringBoard and evict OldApp1 in favor of NewApp4,
-  // and immediately notify PowerHAL of an app-launch CPU+GPU workload increase.
+  // Opening a 6th app must proactively stay at the 5-thread cap without a wasted 6-thread
+  // Binder attempt, keep backboardd + SpringBoard, evict OldApp1 in favor of NewApp4, and
+  // immediately notify PowerHAL of an app-launch CPU+GPU workload increase.
   fake.guests[505] = "NewApp4";
   hint.add_guest(505);
-  check(fake.set_to.size() == 2 &&
-            fake.set_to[1] == std::vector<int32_t>({500, 501, 503, 504, 505}),
-        "capped guest setThreads falls back to 5 keeping backboardd, SpringBoard, and newest apps");
+  check(fake.set_to.size() == 1 &&
+            fake.set_to[0] == std::vector<int32_t>({500, 501, 503, 504, 505}),
+        "capped guest setThreads proactively stays at 5 keeping backboardd, SpringBoard, and newest apps");
   check(fake.workload_increases.size() == 2 &&
             fake.workload_increases[0].name == "idroid-app-launch" &&
             fake.workload_increases[0].cpu && fake.workload_increases[0].gpu,
         "app launch immediately notifies both ADPF sessions of CPU+GPU workload increase");
+}
+
+void test_guest_cap_prevents_overcommit_and_churn() {
+  Fake fake;
+  g = &fake;
+  fake.threads = {101};
+  fake.cap = 5;
+  fake.refuse_above = 32;  // HAL accepts 20+ threads on non-graphics sessions (API 37 MediaTek)
+  fake.guests = {
+      {500, "backboardd"}, {501, "SpringBoard"}, {502, "Bg1"},
+      {503, "Bg2"},        {504, "Fg1"},         {505, "Fg2"},
+      {506, "Fg3"},
+  };
+  FrameHint hint(seam_say, test_seams(), &fake);
+  for (int32_t tid = 500; tid <= 506; ++tid) hint.add_guest(tid);
+  hint.report(5000000, 16666666);
+  std::vector<int32_t> made_guest = fake.made.size() >= 2 ? fake.made[1] : std::vector<int32_t>{};
+  std::sort(made_guest.begin(), made_guest.end());
+  check(fake.made.size() == 2 &&
+            made_guest == std::vector<int32_t>({500, 501, 504, 505, 506}),
+        "guest session caps at platform_limit (5) even when HAL would accept larger sets");
+  // Background threads outside the top-5 exiting must not cause setThreads Binder churn.
+  fake.guests.erase(502);
+  fake.guests.erase(503);
+  fake.now += 2000000000;
+  hint.report(5000000, 16666666);
+  check(fake.set_to.empty(), "evicted background guest threads exiting trigger zero setThreads calls");
+  // A rapid burst of launches within 250 ms coalesces workload-increase Binder calls while
+  // still updating the active top-5 thread set.
+  const size_t before_launches = fake.workload_increases.size();
+  fake.guests[507] = "AppA";
+  hint.add_guest(507);
+  fake.now += 50000000;
+  fake.guests[508] = "AppB";
+  hint.add_guest(508);
+  check(fake.set_to.size() == 2 &&
+            fake.set_to[1] == std::vector<int32_t>({500, 501, 506, 507, 508}),
+        "rapid launches rotate newest foreground apps into the capped guest session");
+  check(fake.workload_increases.size() == before_launches + 2,
+        "burst spawns within 250 ms coalesce app-launch workload notifications");
 }
 
 void test_sparse_home_idle_resume() {
@@ -585,6 +626,7 @@ int main() {
   test_guest_resume_and_refusal();
   test_no_hal_no_guest_session();
   test_guest_capped_evicts_oldest_apps_and_boosts_launch();
+  test_guest_cap_prevents_overcommit_and_churn();
   test_sparse_home_idle_resume();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
