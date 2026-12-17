@@ -70,3 +70,4 @@ Runtime-keep-declared-Shared-heap-coherence-on-Mali-.patch
 BGR10_XR-blends-needing-dual-source-fall-back-to-sha.patch
 Runtime-cache-heap_image_requirements-per-TextureDes.patch
 Runtime-optimize-ARM-Mali-G68-barriers-AFBC-and-shar.patch
+Runtime-fix-shadow-reuse-for-deep-mipmaps-MTLHeap-al.patch

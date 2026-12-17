@@ -155,11 +155,23 @@ Mali-G68 MC4 / MT6877 (`SM-A346E`) optimization:
      which targets full-floor Immortalis-G925 `0x0c401000`) on `!floor::small()`
      so small-floor Mali-G68 MC4 keeps AFBC bandwidth compression and avoids
      multi-GB Shared heap flushes.
-2. **`gpu/host`:**
-   - API 35 `reportActualWorkDuration2` (CPU+GPU DVFS boost for MediaTek GED/Mali)
-     and API 36 `createSessionUsingConfig` graphics-pipeline session (5-thread cap)
-     on top of `v0.10`'s `FrameHint` (without the regressive `#19` second
-     guest-session churn).
+   - `Runtime-fix-shadow-reuse-for-deep-mipmaps-MTLHeap-al.patch` (#73): fixes
+     heavy UI/blur shadow-copy regressions on non-feedback-loop GPUs (Mali-G68)
+     by raising `shadow::keep` capacity to `KEPT = 16` with smallest-texel
+     eviction (preserving mip 0..3 on 12-mip pyramids), tracking `Option<u32>`
+     `hazard` on `alias::Placement` for selective `MTLHeap` alias invalidation
+     so heap-allocated Core Animation mipmaps reuse clean shadow levels across
+     passes, skipping `DONT_CARE` rendered-subresource copies on the first draw,
+     coalescing contiguous mip barriers (`shadow::merge_ranges`), and narrowing
+     copy-completion back barriers (`COPY/NONE` on read-only source images and
+     `COPY|CLEAR/TRANSFER_WRITE` on shadows).
+2. **`gpu/host` & `kernel`:**
+   - API 35 `reportActualWorkDuration2` (CPU+GPU DVFS boost for MediaTek GED/Mali),
+     API 36 `createSessionUsingConfig` graphics-pipeline session (5-thread cap),
+     and Guest ADPF (`kFrameThread = 17`, `guest_session_` pinning `backboardd`/
+     `SpringBoard` + newest launched apps under PowerHAL thread caps) on top of
+     `v0.10`'s `FrameHint`, plus `QOS_CLASS_USER_INTERACTIVE` main-thread startup
+     for app processes (`proc::spawned_as_app`).
    - `AsyncBlockReclaim` (`gpu/host/block_reclaim.hpp` + `gpu-reclaim` worker)
      wired into `v0.10`'s `gpu-host.cpp` (maintaining `surfaces_by_offset_`) with
      `kPresentDrawnMs = 250` ms.
@@ -170,7 +182,8 @@ Mali-G68 MC4 / MT6877 (`SM-A346E`) optimization:
      `clearLegacyFullMarkers` and `PosterCache.refresh` for small-floor GPU.
    - Explicit `120 Hz` option (`Gpu.RefreshMode.HZ120`) alongside `Auto` (capped
      at 60 Hz on small-floor GPUs), `60 Hz`, and `30 Hz`, with One UI
-     `refresh_rate_mode` detection (`effectivePeak`).
+     `refresh_rate_mode` detection (`effectivePeak`) and `ScrollPacing`
+     `ADAPTIVE_RAMP_MS` for adaptive 60→120 Hz panels.
    - Lock Android system gestures (Home / Quick Panel) with double-Back exit.
 4. **Clean `v0.10` `kernel/proc.cpp` & `app/jni/display.c`:**
    - Eliminates the `#19` regression caused by shielding Poster/Wallpaper appexes

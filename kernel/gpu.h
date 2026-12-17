@@ -101,6 +101,11 @@ gpulink::SwapResult swap_surface(uint32_t surface, uint64_t since_ns, uint64_t p
                                  uint64_t wait_name, uint64_t wait_value, uint32_t timeout_ms,
                                  uint64_t signal_name, uint64_t signal_value);
 
+// The calling thread carries iOS's frames (the compositor's render thread, an app's main
+// thread): the host gives it the frame's performance hint (kernel/gpu_link.h's kFrameThread).
+// Nothing where there is no host.
+void frame_thread();
+
 // ---- surfaces in place (with a host) -------------------------------------------------------------
 //
 // The GPU works on an IOSurface's own pages where they are bytes of the host's surface RAM, one

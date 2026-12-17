@@ -12,6 +12,23 @@ public final class ScrollPacingTest {
         }
         if (ScrollPacing.dragWaitNanos(60, 60) != 0 || ScrollPacing.dragWaitNanos(144, 120) != 0)
             throw new AssertionError();
+        // Adaptive 120 Hz panel idling at 60 Hz keeps drag pacing during the initial ramp
+        // window, then drops it if the active rate stays capped at 60 Hz.
+        if (ScrollPacing.dragWaitNanos(120, 60f, 120f, false, true) != Math.round(1e9 / 120f))
+            throw new AssertionError("adaptive 120 Hz ramp");
+        if (ScrollPacing.dragWaitNanos(120, 60f, 120f, false, false) != 0)
+            throw new AssertionError("sustained 60 Hz cap");
+        if (ScrollPacing.dragWaitNanos(120, 60f, 120f, true, true) != 0)
+            throw new AssertionError("battery saver");
+        if (ScrollPacing.dragWaitNanos(120, 60f, 60f, false, true) != 0)
+            throw new AssertionError("60 Hz only");
+
+        ScrollPacing adaptive = new ScrollPacing();
+        adaptive.down(0, 0, 10);
+        if (!adaptive.move(0, 20, 100) || !adaptive.inAdaptiveRamp(100 + ScrollPacing.ADAPTIVE_RAMP_MS))
+            throw new AssertionError("inside ramp window");
+        if (adaptive.inAdaptiveRamp(100 + ScrollPacing.ADAPTIVE_RAMP_MS + 1))
+            throw new AssertionError("past ramp window");
 
         ScrollPacing s = new ScrollPacing();
         s.down(20, 50, 10);

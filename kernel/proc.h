@@ -281,4 +281,8 @@ int task_suspend_resume(int task, bool suspend);
 int darwin_signal_to_linux(int sig);
 int linux_signal_to_darwin(int sig);
 
+// Whether this process was spawned as an app (POSIX_SPAWN_PROC_TYPE_APP_DEFAULT or
+// POSIX_SPAWN_PROC_TYPE_APP_TAL).
+bool spawned_as_app();
+
 }  // namespace idroid::proc

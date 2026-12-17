@@ -139,6 +139,9 @@ class FrameHint {
     int64_t (*now)() = nullptr;
     int32_t (*self)() = nullptr;
     ThreadKind (*thread_kind)(int32_t tid) = nullptr;
+    // A guest thread's name, false where the thread is gone: one that is gone or now another's
+    // leaves the guest's session.
+    bool (*guest_comm)(int32_t tid, char (&comm)[64]) = nullptr;
     CreateSession create = nullptr;
     UpdateTarget update_target = nullptr;
     ReportActual report = nullptr;
@@ -153,6 +156,7 @@ class FrameHint {
   explicit FrameHint(void (*say)(const char* fmt, ...)) : say_(say) { defaults(); }
 
   ~FrameHint() {
+    if (guest_session_ && seams_.close) seams_.close(guest_session_);
     if (work_duration_ && wd_release_) wd_release_(work_duration_);
   }
 
@@ -184,7 +188,8 @@ class FrameHint {
     std::lock_guard<std::mutex> hold(lock_);
     if (unsupported_ || !load()) return;
     const int64_t now = seams_.now();
-    if (threads_at_ < 0 || now - threads_at_ >= kThreadRefreshNs) {
+    const bool rescan = threads_at_ < 0 || now - threads_at_ >= kThreadRefreshNs;
+    if (rescan) {
       // Start with a live scan. After idle, keep reporting on the old session
       // until a new placement scan arrives instead of walking /proc at resume.
       if (!placement_scans || threads_at_ < 0)
@@ -196,10 +201,15 @@ class FrameHint {
         update_threads(now, std::move(ids), pending_.data());
       }
     }
-    if (!session_) return;
+    if (unsupported_) return;
+    if (rescan || guests_changed_) update_guests();
+    if (!session_ && !guest_session_) return;
     const int64_t effective_target = (period_ns * 3) / 4;
-    if (effective_target != target_ns_ && seams_.update_target(session_, effective_target) == 0)
+    if (session_ && effective_target != target_ns_ && seams_.update_target(session_, effective_target) == 0)
       target_ns_ = effective_target;
+    if (guest_session_ && effective_target != guest_target_ns_ &&
+        seams_.update_target(guest_session_, effective_target) == 0)
+      guest_target_ns_ = effective_target;
     int64_t reported_ns = actual_ns;
     // The Home Screen can keep sending small updates at 10 Hz. No single gap
     // reaches the idle threshold there. Request headroom once when the cadence
@@ -213,14 +223,41 @@ class FrameHint {
       sparse_since_ = -1;
     else if (sparse_since_ < 0)
       sparse_since_ = last_report_at_;
-    if (resume) {
-      reported_ns = std::max(actual_ns, effective_target * 2);
-      if (seams_.notify_workload_increase)
-        seams_.notify_workload_increase(session_, true, true, "idroid-resume");
-    }
+    if (resume) reported_ns = std::max(actual_ns, effective_target * 2);
     last_report_at_ = now;
-    report_duration(session_, now - actual_ns, reported_ns);
+    const int64_t start_ts = std::max<int64_t>(1, now - actual_ns);
+    for (void* session : {session_, guest_session_}) {
+      if (!session) continue;
+      if (resume && seams_.notify_workload_increase)
+        seams_.notify_workload_increase(session, true, true, "idroid-resume");
+      report_duration(session, start_ts, reported_ns);
+    }
     note(now, actual_ns, drawn);
+  }
+
+  // A thread of iOS's that carries the frame (kFrameThread): if sessions are already live,
+  // add it immediately and notify PowerHAL of an app-launch CPU+GPU workload increase so the
+  // launching app's main thread and Mali GPU boost before its first frame.
+  void add_guest(int32_t tid) {
+    char comm[64] = {};
+    std::lock_guard<std::mutex> hold(lock_);
+    if (!seams_.guest_comm(tid, comm)) return;
+    for (auto it = guests_.begin(); it != guests_.end(); ++it) {
+      if (it->tid != tid) continue;
+      guests_.erase(it);
+      break;
+    }
+    guests_.push_back({tid, comm});
+    if (guests_.size() > kMaxSessionThreads) guests_.erase(guests_.begin());
+    guests_changed_ = true;
+    if (!unsupported_ && manager_ && (session_ || guest_session_)) {
+      update_guests();
+      if (seams_.notify_workload_increase) {
+        if (session_) seams_.notify_workload_increase(session_, true, true, "idroid-app-launch");
+        if (guest_session_)
+          seams_.notify_workload_increase(guest_session_, true, true, "idroid-app-launch");
+      }
+    }
   }
 
  private:
@@ -248,6 +285,7 @@ class FrameHint {
     if (!seams_.now) seams_.now = &FrameHint::now_ns;
     if (!seams_.self) seams_.self = &FrameHint::self_tid;
     if (!seams_.thread_kind) seams_.thread_kind = &FrameHint::thread_kind;
+    if (!seams_.guest_comm) seams_.guest_comm = &FrameHint::any_thread_comm;
   }
 
   static int64_t now_ns() {
@@ -267,6 +305,29 @@ class FrameHint {
     close(fd);
     return n > 0;
   }
+
+  // Any thread's name, by its id alone.
+  static bool any_thread_comm(int32_t tid, char (&comm)[64]) {
+    char path[48];
+    snprintf(path, sizeof path, "/proc/%d/comm", tid);
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    const ssize_t n = read(fd, comm, sizeof comm - 1);
+    close(fd);
+    return n > 0;
+  }
+
+  // Whether `comm` belongs to iOS's core compositor or Home shell, which should stay pinned in
+  // the guest ADPF session even under a tight PowerHAL thread cap (e.g. 5 threads).
+  static bool is_core_guest_comm(const std::string& comm) {
+    return comm.rfind("backboardd", 0) == 0 || comm.rfind("SpringBoard", 0) == 0 ||
+           comm.rfind("WindowServer", 0) == 0;
+  }
+
+  struct Guest {
+    int32_t tid;
+    std::string comm;
+  };
 
   // What `tid` is, from one comm read: `reims-vgpu.wind` draws the window; the translator's
   // submit and completion threads and this host's service and display threads carry the frame;
@@ -573,6 +634,101 @@ class FrameHint {
     return true;
   }
 
+  // Choose `count` guest threads when capped: keep core compositor/shell threads (`backboardd`,
+  // `SpringBoard`) first, then the most recently launched app threads so newly opened apps get
+  // ADPF boost instead of being evicted by older background apps.
+  std::vector<int32_t> select_guests(const std::vector<Guest>& live, size_t count) const {
+    if (count >= live.size()) {
+      std::vector<int32_t> all;
+      all.reserve(live.size());
+      for (const Guest& g : live) all.push_back(g.tid);
+      return all;
+    }
+    std::vector<int32_t> chosen;
+    chosen.reserve(count);
+    for (auto it = live.rbegin(); it != live.rend() && chosen.size() < count; ++it) {
+      if (is_core_guest_comm(it->comm)) chosen.push_back(it->tid);
+    }
+    for (auto it = live.rbegin(); it != live.rend() && chosen.size() < count; ++it) {
+      if (!is_core_guest_comm(it->comm)) chosen.push_back(it->tid);
+    }
+    return chosen;
+  }
+
+  bool try_guest_set(std::vector<int32_t> take) {
+    std::sort(take.begin(), take.end());
+    if (take == guest_tids_) {
+      guest_refused_ = false;
+      return true;
+    }
+    if (guest_session_ && seams_.set_threads) {
+      if (seams_.set_threads(guest_session_, take.data(), take.size()) != 0) return false;
+      guest_tids_ = std::move(take);
+      guest_refused_ = false;
+      say_("the frame hint: a session of iOS's %zu threads", guest_tids_.size());
+      return true;
+    }
+    return false;
+  }
+
+  // The guest's session over the threads iOS named that still stand (add_guest): one whose name
+  // changed is gone, its id perhaps another thread's. When the full set is refused (e.g. a
+  // PowerHAL cap of 5 threads), fall back to platform_limit() then halve down to one while
+  // keeping core compositor/shell threads and the newest launched apps in the session.
+  void update_guests() {
+    guests_changed_ = false;
+    std::vector<Guest> live;
+    for (auto it = guests_.begin(); it != guests_.end();) {
+      char comm[64] = {};
+      if (!seams_.guest_comm(it->tid, comm) || it->comm != comm) {
+        it = guests_.erase(it);
+        continue;
+      }
+      live.push_back(*it);
+      ++it;
+    }
+    if (live.empty()) {
+      if (guest_session_) seams_.close(guest_session_);
+      guest_session_ = nullptr;
+      guest_tids_.clear();
+      return;
+    }
+    const size_t cap = platform_limit();
+    if (guest_session_ && seams_.set_threads) {
+      size_t n = live.size();
+      if (try_guest_set(select_guests(live, n))) return;
+      while (n > 1) {
+        n = cap && cap < n ? cap : (n + 1) / 2;
+        if (try_guest_set(select_guests(live, n))) return;
+      }
+      if (!guest_refused_) say_("the frame hint: iOS's %zu threads were refused", live.size());
+      guest_refused_ = true;
+      return;
+    }
+    if (guest_session_) {
+      seams_.close(guest_session_);
+      guest_session_ = nullptr;
+      guest_tids_.clear();
+    }
+    const int64_t target = guest_target_ns_ ? guest_target_ns_ : target_ns_ ? target_ns_ : kSecondNs / 60;
+    for (size_t n = live.size(); n > 0;) {
+      std::vector<int32_t> take = select_guests(live, n);
+      guest_session_ = seams_.create(manager_, take.data(), take.size(), target);
+      if (guest_session_) {
+        std::sort(take.begin(), take.end());
+        guest_tids_ = std::move(take);
+        guest_target_ns_ = target;
+        guest_refused_ = false;
+        say_("the frame hint: a session of iOS's %zu threads", guest_tids_.size());
+        return;
+      }
+      if (n == 1) break;
+      n = cap && cap < n ? cap : (n + 1) / 2;
+    }
+    if (!guest_refused_) say_("the frame hint: iOS's %zu threads were refused", live.size());
+    guest_refused_ = true;
+  }
+
   // The log's one line for a refused session, for as long as none is taken.
   void refused(size_t asked) {
     if (refused_) return;
@@ -596,10 +752,10 @@ class FrameHint {
       say_("the frame hint: %zu frames in %.2f s took %.1f ms from swap to picture at the median (longest %.1f) "
            "against %.2f ms; %zu threads",
            times_.size(), seconds, times_[times_.size() / 2] / 1e6, times_.back() / 1e6,
-           target_ns_ / 1e6, tids_.size());
+           target_ns_ / 1e6, tids_.size() + guest_tids_.size());
     } else {
       say_("the frame hint: 0 frames drawn in %.2f s against %.2f ms; %zu threads", seconds,
-           target_ns_ / 1e6, tids_.size());
+           target_ns_ / 1e6, tids_.size() + guest_tids_.size());
     }
     if (timed_out_)
       say_("the frame hint: %zu presents timed out waiting for the window's draw in %.2f s",
@@ -632,6 +788,12 @@ class FrameHint {
   bool graphics_pipeline_ = false;
   bool gfx_failed_ = false;
   std::vector<int32_t> tids_;  // the session's, sorted
+  std::vector<Guest> guests_;        // iOS's threads that carry the frame, oldest named first
+  bool guests_changed_ = false;      // named since the guest's session was last brought up to date
+  void* guest_session_ = nullptr;    // the session over them
+  std::vector<int32_t> guest_tids_;  // its threads, sorted
+  int64_t guest_target_ns_ = 0;
+  bool guest_refused_ = false;
   std::vector<int32_t> all_;   // this process's, as last read
   std::vector<Thread> pending_;
   int64_t pending_at_ = -1;

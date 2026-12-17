@@ -125,12 +125,42 @@ final class DisplayLink {
         if (view == owner) setFrameRate(hz);
     }
 
+    private static int cachedModeKey = -1;
+    private static int cachedGuestHz = -1;
+    private static float cachedSupportedHz = 0;
+
     /** Renewed as the finger moves. Only wait for a commit when the two clocks match. */
     static synchronized void drag(PanelView view, int guestHz) {
+        drag(view, guestHz, false);
+    }
+
+    static synchronized void drag(PanelView view, int guestHz, boolean adaptiveRamp) {
         if (view != owner || Build.VERSION.SDK_INT < 31) return;
         Display d = view.getDisplay();
         float hz = d == null ? 0 : d.getRefreshRate();
-        setPacing(ScrollPacing.dragWaitNanos(guestHz, hz), ScrollPacing.STOPPED_MS * 1_000_000L, true);
+        float supported = hz;
+        if (d != null && guestHz >= 90 && adaptiveRamp) {
+            Display.Mode now = d.getMode();
+            if (now != null) {
+                int modeKey = now.getModeId();
+                if (modeKey != cachedModeKey || guestHz != cachedGuestHz) {
+                    cachedModeKey = modeKey;
+                    cachedGuestHz = guestHz;
+                    cachedSupportedHz = 0;
+                    for (Display.Mode m : d.getSupportedModes()) {
+                        if (m.getPhysicalWidth() == now.getPhysicalWidth()
+                                && m.getPhysicalHeight() == now.getPhysicalHeight()
+                                && Math.abs(m.getRefreshRate() - guestHz) < 1) {
+                            cachedSupportedHz = m.getRefreshRate();
+                            break;
+                        }
+                    }
+                }
+                if (cachedSupportedHz > 0) supported = cachedSupportedHz;
+            }
+        }
+        setPacing(ScrollPacing.dragWaitNanos(guestHz, hz, supported, false, adaptiveRamp),
+                ScrollPacing.STOPPED_MS * 1_000_000L, true);
     }
 
     /** No end-of-scroll event on the link. Cover the fast part after a flick. */

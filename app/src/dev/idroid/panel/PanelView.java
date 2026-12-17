@@ -1896,7 +1896,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (action == MotionEvent.ACTION_MOVE) {
             if (scroll.move(e.getX(), e.getY(), e.getEventTime())
                     && !saverOn && requestedHz >= 90 && hasWindowFocus())
-                DisplayLink.drag(this, requestedHz);
+                DisplayLink.drag(this, requestedHz, scroll.inAdaptiveRamp(e.getEventTime()));
         } else if (action == MotionEvent.ACTION_UP) {
             ViewConfiguration config = ViewConfiguration.get(getContext());
             velocity.computeCurrentVelocity(1000);

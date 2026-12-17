@@ -633,6 +633,46 @@ void test_concurrent_rename_during_adpf_selection() {
         "ADPF session count matches ranked threads with no out-of-bounds read");
 }
 
+void test_guest_session_and_cap() {
+  static std::vector<std::pair<int32_t, std::string>> comms;
+  comms = {
+      {2001, "backboardd"},
+      {2002, "SpringBoard"},
+      {2003, "OldApp1"},
+      {2004, "OldApp2"},
+      {2005, "OldApp3"},
+      {2006, "NewApp4"},
+      {2007, "NewApp5"},
+  };
+  Fake fake;
+  g = &fake;
+  fake.threads = {101, 102};
+  fake.refuse_above = 5;
+  fake.cap = 5;
+  auto seams = test_seams();
+  seams.guest_comm = [](int32_t tid, char (&comm)[64]) {
+    for (const auto& kv : comms) {
+      if (kv.first == tid) {
+        snprintf(comm, sizeof comm, "%s", kv.second.c_str());
+        return true;
+      }
+    }
+    return false;
+  };
+  FrameHint hint(seam_say, seams, &fake);
+  second(hint);  // host session live (101, 102)
+  for (const auto& kv : comms) hint.add_guest(kv.first);
+  // Under a 5-thread PowerHAL cap, guest_session_ keeps backboardd (2001), SpringBoard (2002),
+  // and the 3 newest launched apps (2005, 2006, 2007) — evicting OldApp1 (2003) and OldApp2 (2004).
+  check(!fake.set_to.empty() &&
+            fake.set_to.back() == std::vector<int32_t>({2001, 2002, 2005, 2006, 2007}),
+        "capped guest ADPF session pins core compositor/shell and keeps newest apps");
+  const size_t before_reports = fake.reports.size();
+  hint.report(8000000, 16666666);
+  check(fake.reports.size() == before_reports + 2,
+        "report() feeds both host and guest ADPF sessions");
+}
+
 }  // namespace
 
 int main() {
@@ -656,6 +696,7 @@ int main() {
   test_library_threads_excluded_at_all_counts();
   test_live_tid_retry_on_transient_exit();
   test_concurrent_rename_during_adpf_selection();
+  test_guest_session_and_cap();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
     return 1;
