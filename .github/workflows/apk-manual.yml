@@ -4,9 +4,9 @@
 #
 #   * The Mac-made parts (camera provider, speaker driver, IPA installer, DNS bridge, location
 #     daemon and the Metal bundles) are taken from tiann/iDroid's own build of the same sources
-#     — the `ios` artifact of upstream run 49702826079 (commit c81713642) — instead of a Mac run
-#     of ours. A guard under "iOS parts (from upstream's build of the same sources)" fails the
-#     run loudly if the files those parts are built from ever differ from c81713642's, so a stale
+#     — the `ios` artifact of upstream v0.10 run 50014565354 (commit 80d3073e0) — instead of a
+#     Mac run of ours. A guard under "iOS parts (from upstream's build of the same sources)" fails
+#     the run loudly if the files those parts are built from ever differ from v0.10's, so a stale
 #     artifact can never slip into an APK. The parts are then kept in this repository's own
 #     cache (key: the same sources' hash), so later builds need neither the network nor that
 #     artifact, which expires after a day.
@@ -142,8 +142,9 @@ jobs:
           key: android-signing-key-v2
 
       # The ios parts: from this repository's cache where they are kept, else tiann/iDroid's own
-      # build of the same sources (the ios artifact of upstream run 49702826079), kept here after.
-      # The key is the hash of everything those parts are made from, as apk.yml's ios-kept has it.
+      # build of the same sources (the ios artifact of upstream v0.10 run 50014565354 / 80d3073e0),
+      # kept here after. The key is the hash of everything those parts are made from, as apk.yml's
+      # ios-kept has it.
       - name: iOS parts key
         id: ioskey
         run: |
@@ -153,6 +154,7 @@ jobs:
             scripts/build-gpu.sh gpu/env.sh gpu/sources.lock gpu/patches/reims-vgpu gpu/bundle)
           [ -n "$INPUTS" ]
           HASH=$(printf '%s\n' "$INPUTS" | sha256sum | cut -d' ' -f1)
+          echo "hash=$HASH" >> "$GITHUB_OUTPUT"
           echo "key=ios-xcode-${XCODE_VERSION}-$HASH" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v6
         id: kept
@@ -164,22 +166,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # Fail loudly rather than ship stale parts: the files these are built from must be
-          # c81713642's (upstream run 49702826079) exactly.
-          if ! git diff --quiet c81713642 HEAD -- guest site/idroid-logo.svg gpu/bundle \
-              gpu/patches/reims-vgpu gpu/sources.lock gpu/env.sh scripts/build-camera.sh \
-              scripts/build-audio.sh scripts/build-installer.sh scripts/build-dns.sh \
-              scripts/build-location.sh scripts/build-gpu.sh; then
-            echo "::error::the ios inputs changed since c81713642 (upstream run 49702826079):" \
+          # Fail loudly rather than ship stale parts: the files these are built from must match
+          # v0.10 (80d3073e0, upstream run 50014565354) exactly.
+          EXPECTED_HASH="e8650171e8462ea893c6ea6f2a1e1c320fb5b933949a97b3799bd549b4264c66"
+          if [ "${{ steps.ioskey.outputs.hash }}" != "$EXPECTED_HASH" ]; then
+            echo "::error::the ios inputs hash (${{ steps.ioskey.outputs.hash }}) differs from v0.10 ($EXPECTED_HASH, upstream run 50014565354):" \
               "a Mac build of the new sources is needed before this APK can be built"
-            git diff --stat c81713642 HEAD -- guest site/idroid-logo.svg gpu/bundle \
-              gpu/patches/reims-vgpu gpu/sources.lock gpu/env.sh scripts/build-camera.sh \
-              scripts/build-audio.sh scripts/build-installer.sh scripts/build-dns.sh \
-              scripts/build-location.sh scripts/build-gpu.sh
             exit 1
           fi
           mkdir -p build/ios
-          gh run download 49702826079 -R tiann/iDroid -n ios -D build/ios
+          gh run download 50014565354 -R tiann/iDroid -n ios -D build/ios
           test -f build/ios/ios.tar
       - uses: actions/cache/save@v6
         if: steps.kept.outputs.cache-hit != 'true'
@@ -229,17 +225,14 @@ jobs:
           path: build/gpu/driver
           key: ${{ steps.driver.outputs.cache-primary-key }}
 
-      # This fork carries no tags, and without one scripts/build-apk.sh's version line says
-      # "no git tag", which the check below would read as a missing part. Upstream's tags are
-      # fetched where they are reachable; where even that fails, the version is written here.
+      # This fork carries no tags, and after merging upstream v0.10 alongside earlier branch
+      # history `git describe` can pick an older tag with shorter path length. Anchor the
+      # displayed version cleanly on 0.10 while keeping VERSION_CODE monotonically increasing.
       - name: Version
         run: |
           git fetch -q --tags https://github.com/tiann/iDroid.git 'refs/tags/*:refs/tags/*' || true
-          if ! git describe --tags --match 'v[0-9]*' >/dev/null 2>&1; then
-            V08=$(git rev-parse 5513f0f)   # v0.8, upstream's tag
-            echo "VERSION_NAME=0.8-$(git rev-list --count $V08..HEAD)-g$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
-            echo "VERSION_CODE=$(git rev-list --count HEAD)" >> "$GITHUB_ENV"
-          fi
+          echo "VERSION_NAME=0.10-mali-g$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          echo "VERSION_CODE=$(git rev-list --count HEAD)" >> "$GITHUB_ENV"
 
       - name: APK
         id: apk

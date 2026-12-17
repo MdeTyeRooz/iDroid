@@ -8,12 +8,19 @@
 #include <pthread.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <poll.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
+#ifndef MADV_WIPEONFORK
+#define MADV_WIPEONFORK 18
+#endif
+
 #include <atomic>
 #include <cerrno>
+#include <cstdlib>
 #include <new>
 #include <climits>
 #include <cstring>
@@ -122,20 +129,73 @@ constexpr int kWlHash = 8192;  // power of 2, >= 2 * kMaxKqs
 constexpr uint32_t NOTE_WL_THREAD_REQUEST = 0x1, NOTE_WL_SYNC_WAIT = 0x4, NOTE_WL_SYNC_WAKE = 0x8,
                    NOTE_WL_END_OWNERSHIP = 0x20, NOTE_WL_DISCOVER_OWNER = 0x80,
                    NOTE_WL_IGNORE_ESTALE = 0x100, NOTE_WL_DISCOVER_INTERMEDIATE = 0x200;
+
+// A sparse set of unconnected streams. A dup shares the socket's serial even
+// after the original descriptor is closed, including above kSockBits.
+struct WaitingSocket { int fd; uint64_t serial; };
+
+// Large per-process tables kept on a MADV_WIPEONFORK anonymous mapping rather than .bss:
+// fork() neither write-protects the parent's pages (no COW TLB shootdowns in launchd) nor
+// copies their PTEs to the child, and reset_after_fork() skips zeroing them on fork().
+// Unused slots remain zero-filled (used == false); free_knote() callers value-initialize each
+// allocated Knote (`g_knotes[i] = {}`) so edge_fd = -1 and timer_pos = -1.
+struct Tables {
+  std::atomic<uint32_t> wl_seq[kMaxKnotes];
+  uint32_t wl_waiters[kMaxKnotes];
+  Knote knotes[kMaxKnotes];
+  Kq kqs[kMaxKqs];
+  int32_t wl_hash[kWlHash];
+  WaitingSocket waiting[kMaxKnotes];
+  int16_t timer_knotes[kMaxKnotes];
+};
+
+bool g_tables_wipe_on_fork = false;
+pid_t g_tables_pid = 0;
+
+Tables* alloc_tables() {
+  const size_t bytes = (sizeof(Tables) + 4095u) & ~size_t{4095};
+  void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (p == MAP_FAILED) abort();
+  g_tables_wipe_on_fork = (madvise(p, bytes, MADV_WIPEONFORK) == 0);
+  g_tables_pid = getpid();
+  return static_cast<Tables*>(p);
+}
+
+Tables* const g_t = alloc_tables();
 // Per-knote sync-wait futexes so NOTE_WL_SYNC_WAKE wakes only its own waiter instead of
 // thundering-herding every thread sleeping on any workloop in the process.
-std::atomic<uint32_t> g_wl_seq[kMaxKnotes];
-uint32_t g_wl_waiters[kMaxKnotes];
-Knote g_knotes[kMaxKnotes];
+auto& g_wl_seq = g_t->wl_seq;
+auto& g_wl_waiters = g_t->wl_waiters;
+auto& g_knotes = g_t->knotes;
+std::vector<int> g_replacing;  // one entry per concurrent dup2/dup3, under g_lock
+// Fork-safe tracking of live edge_fd duplicates owned by knotes (closed in reset_after_fork).
+// Protected by leaf lock g_edge_lock (ordered inside g_lock and acquired across fork_guest())
+// so a concurrent fork() never observes an untracked duplicate or half-mutated container.
+Lock g_edge_lock;
+int g_edge_fds[kMaxKnotes];
+int g_edge_fd_count = 0;
+
+void track_edge_fd_locked(int fd) {
+  if (g_edge_fd_count < kMaxKnotes) g_edge_fds[g_edge_fd_count++] = fd;
+}
+
+void untrack_edge_fd_locked(int fd) {
+  for (int i = 0; i < g_edge_fd_count; ++i) {
+    if (g_edge_fds[i] == fd) {
+      g_edge_fds[i] = g_edge_fds[--g_edge_fd_count];
+      return;
+    }
+  }
+}
 // One past the highest knote slot this process has used (slots are handed out lowest
 // first, so the used ones sit at the bottom): what a scan of the table has to cover. The
 // table is megabytes; a process has tens to hundreds of knotes.
 int g_knote_end;
 int g_free_knote_hint;
-Kq g_kqs[kMaxKqs];
+auto& g_kqs = g_t->kqs;
 int g_kq_end;
 // Open-addressed map from workloop id (wl_id != 0) to kq index + 1 (0 = empty, -1 = tombstone).
-int32_t g_wl_hash[kWlHash];
+auto& g_wl_hash = g_t->wl_hash;
 int g_wl_tombstones;
 Lock g_lock;
 int g_workq_kq = -1;
@@ -245,13 +305,10 @@ int g_epoll = -1;
 pthread_t g_epoll_thread;
 constexpr int kSockBits = 65536;
 uint64_t g_sock_connecting[kSockBits / 64];
-// A sparse set of unconnected streams. A dup shares the socket's serial even
-// after the original descriptor is closed, including above kSockBits.
-struct WaitingSocket { int fd; uint64_t serial; };
-WaitingSocket g_waiting[kMaxKnotes];
+auto& g_waiting = g_t->waiting;
 int g_nwaiting;
 uint64_t g_next_socket;
-int16_t g_timer_knotes[kMaxKnotes];
+auto& g_timer_knotes = g_t->timer_knotes;
 int g_ntimer_knotes = 0;
 uint64_t g_timer_next_deadline = UINT64_MAX;
 uint64_t g_timer_wake_mono_ns = UINT64_MAX;
@@ -460,23 +517,28 @@ uint32_t epoll_events(const Knote& k) {
   return 0;
 }
 
+void set_epoll_events(int fd, uint32_t events) {
+  if (!events) {
+    epoll_ctl(g_epoll, EPOLL_CTL_DEL, fd, nullptr);
+    return;
+  }
+  epoll_event ev{};
+  ev.data.fd = fd;
+  ev.events = events | EPOLLONESHOT;
+  if (epoll_ctl(g_epoll, EPOLL_CTL_MOD, fd, &ev) != 0) epoll_ctl(g_epoll, EPOLL_CTL_ADD, fd, &ev);
+}
+
 // epoll has one registration per fd. Network.framework watches the same socket
 // for incoming data and completion of a nonblocking connect at the same time.
 void update_epoll(int fd) {
   if (g_epoll < 0) return;
-  epoll_event ev{};
-  ev.data.fd = fd;
+  uint32_t events = 0;
   for (int i = 0; i < g_knote_end; ++i) {
     auto& k = g_knotes[i];
     if (!k.used || k.dying || !k.in_epoll || k.kev.ident != uint64_t(fd)) continue;
-    ev.events |= epoll_events(k);
+    events |= epoll_events(k);
   }
-  if (!ev.events) {
-    epoll_ctl(g_epoll, EPOLL_CTL_DEL, fd, nullptr);
-    return;
-  }
-  ev.events |= EPOLLONESHOT;
-  if (epoll_ctl(g_epoll, EPOLL_CTL_MOD, fd, &ev) != 0) epoll_ctl(g_epoll, EPOLL_CTL_ADD, fd, &ev);
+  set_epoll_events(fd, events);
 }
 
 // EPOLL_CTL_MOD polls again, so sharing the one-shot registration with
@@ -487,6 +549,17 @@ bool persistent_edge(uint16_t flags) {
 
 constexpr int kEdgeFdMin = 900;
 uint64_t edge_generation;
+int arm_edge(int i, int fd, int op) {
+  Knote& k = g_knotes[i];
+  epoll_event ev{};
+  ev.events = epoll_events(k) | EPOLLET;
+  ev.data.u64 = (1ull << 63) | (++edge_generation << 16) | i;
+  if (epoll_ctl(g_epoll, op, fd, &ev) < 0) return d::err(errno);
+  k.edge_fd = fd;
+  k.edge_token = ev.data.u64;
+  return 0;
+}
+
 int register_edge(int i, int fd) {
   Knote& k = g_knotes[i];
   mark_tracked_fd(fd);
@@ -498,26 +571,32 @@ int register_edge(int i, int fd) {
     k.edge_token = 0;
     return 0;
   }
-  epoll_event ev{};
-  ev.events = epoll_events(k) | EPOLLET;
-  ev.data.u64 = (1ull << 63) | (++edge_generation << 16) | i;
-  if (epoll_ctl(g_epoll, EPOLL_CTL_ADD, fd, &ev) < 0) return d::err(errno);
-  k.edge_fd = fd;
-  k.edge_token = ev.data.u64;
-  return 0;
+  return arm_edge(i, fd, EPOLL_CTL_ADD);
 }
 
-int watch_edge(int i) {
+int watch_edge(int i, int replace_fd = -1) {
+  Hold eh(g_edge_lock);
   int fd = fcntl(static_cast<int>(g_knotes[i].kev.ident), F_DUPFD_CLOEXEC, kEdgeFdMin);
   if (fd < 0) return d::err(errno);
   int err = register_edge(i, fd);
-  if (err) close(fd);
-  return err;
+  if (err) {
+    close(fd);
+    return err;
+  }
+  track_edge_fd_locked(fd);
+  if (replace_fd >= 0) {
+    epoll_ctl(g_epoll, EPOLL_CTL_DEL, replace_fd, nullptr);
+    untrack_edge_fd_locked(replace_fd);
+  }
+  return 0;
 }
 
 void unwatch_edge(Knote& k) {
-  epoll_ctl(g_epoll, EPOLL_CTL_DEL, k.edge_fd, nullptr);
-  close(k.edge_fd);
+  Hold eh(g_edge_lock);
+  const int fd = k.edge_fd;
+  epoll_ctl(g_epoll, EPOLL_CTL_DEL, fd, nullptr);
+  close(fd);
+  untrack_edge_fd_locked(fd);
   k.edge_fd = -1;
   k.edge_token = 0;
 }
@@ -549,11 +628,17 @@ void* epoll_main(void*) {
         activate(j);
         continue;
       }
+      // With g_lock held, only the current knote changes its interest. Collect
+      // the surviving mask here instead of scanning the table again for this fd.
+      uint32_t remaining = 0;
       for (int j = 0; j < g_knote_end; ++j) {
         auto& k = g_knotes[j];
         if (!k.used || k.dying || !k.in_epoll || k.kev.ident != uint64_t(fd)) continue;
         uint32_t ready = epoll_events(k);
-        if (!(events & (ready | EPOLLERR | EPOLLHUP))) continue;
+        if (!(events & (ready | EPOLLERR | EPOLLHUP))) {
+          remaining |= ready;
+          continue;
+        }
         k.in_epoll = false;
         if (k.kev.filter == EVFILT_SOCK) {
           // A server may send the response and FIN together. Network.framework still
@@ -567,7 +652,9 @@ void* epoll_main(void*) {
           }
           // A newly asserted flag triggers delivery of all requested current levels.
           if (!(k.sock_state & ~previous & k.kev.fflags)) {
-            k.in_epoll = epoll_events(k) != 0;
+            uint32_t next = epoll_events(k);
+            k.in_epoll = next != 0;
+            remaining |= next;
             continue;
           }
         } else if (k.kev.filter == EVFILT_READ ? (events & (EPOLLHUP | EPOLLRDHUP)) : (events & EPOLLHUP)) {
@@ -575,7 +662,7 @@ void* epoll_main(void*) {
         }
         activate(j);
       }
-      update_epoll(fd);
+      set_epoll_events(fd, remaining);
     }
   }
   return nullptr;
@@ -868,7 +955,11 @@ void epoll_arm(int i) {
 
 void timer_set(Knote& k) {
   uint32_t f = k.kev.fflags;
-  int64_t v = k.kev.data;
+  // A nonpositive delay or a date before the epoch is already due.
+  // Converting a negative value to unsigned first could defer it for years.
+  int64_t v = k.kev.data > 0 ? k.kev.data : 0;
+  k.kev.flags |= EV_CLEAR;
+  if (f & 0x8) k.kev.flags |= EV_ONESHOT;  // NOTE_ABSOLUTE has no interval
   uint64_t ticks;
   if (f & 0x100) ticks = static_cast<uint64_t>(v);                         // NOTE_MACHTIME
   else if (f & 0x4) ticks = ns_to_abs(static_cast<uint64_t>(v));           // NOTE_NSECONDS
@@ -891,6 +982,7 @@ void timer_set(Knote& k) {
     k.interval = (k.kev.flags & EV_ONESHOT) ? 0 : ticks;
   }
   k.fired = 0;
+  k.active = false;  // Discard an uncollected expiry of the previous timer.
   if (k.deadline) {
     const uint64_t now_abs = commpage::absolute_time();
     const uint64_t now_mono = mono_now_ns();
@@ -958,6 +1050,13 @@ int apply(int kq, const Kev& c) {
   ILOG(kTrap, "  kev change kq %d ident %#llx filter %d flags %#x fflags %#x qos %#x data %lld ext %#llx/%#llx",
        kq, (unsigned long long)c.ident, c.filter, c.flags, c.fflags, c.qos, (long long)c.data,
        (unsigned long long)c.ext[0], (unsigned long long)c.ext[1]);
+  // The old host fd is still open between fd_closed and dup2. A private
+  // edge duplicate taken there would keep watching the old file indefinitely.
+  if ((c.flags & EV_ADD) &&
+      (c.filter == EVFILT_READ || c.filter == EVFILT_WRITE || c.filter == EVFILT_SOCK)) {
+    for (int fd : g_replacing)
+      if (c.ident == static_cast<uint64_t>(fd)) return d::EBADF_;
+  }
   bool udata_specific = c.flags & EV_UDATA_SPECIFIC;
   int i = find(kq, c.ident, c.filter, c.udata, udata_specific);
   record((c.flags & EV_DELETE) ? (i < 0 ? 'd' : 'D') : 'C', kq, c, i < 0 && (c.flags & EV_DELETE) ? 2 : 0);
@@ -994,6 +1093,12 @@ int apply(int kq, const Kev& c) {
     }
     drop(i);
     return 0;
+  }
+  if (c.filter == EVFILT_TIMER && (c.flags & EV_ADD)) {
+    // Darwin sys/event.h: seconds, microseconds, nanoseconds and Mach
+    // ticks are mutually exclusive. Validate before changing a live timer.
+    uint32_t units = c.fflags & (0x1 | 0x2 | 0x4 | 0x100);
+    if (units & (units - 1)) return d::EINVAL_;
   }
   if (i < 0) {
     if (!(c.flags & EV_ADD)) return d::ENOENT_;
@@ -1088,6 +1193,14 @@ int apply(int kq, const Kev& c) {
   }
   // Modify an existing knote.
   Knote& k = g_knotes[i];
+  // XNU samples readiness again on an explicit enable or re-add, even
+  // after EV_CLEAR consumed the last edge. Re-poll only this filter's
+  // duplicate and retire any event already in flight under the old token.
+  bool recheck = (c.flags & EV_ENABLE) || (k.enabled && (c.flags & EV_ADD));
+  if (recheck && !(c.flags & EV_DISABLE) && k.edge_token && !k.active &&
+      (!(c.flags & EV_ADD) || persistent_edge(c.flags))) {
+    if (int err = arm_edge(i, k.edge_fd, EPOLL_CTL_MOD)) return err;
+  }
   if (c.flags & EV_ADD) {
     if ((c.filter == EVFILT_READ || c.filter == EVFILT_WRITE) &&
         persistent_edge(c.flags) != persistent_edge(k.kev.flags)) {
@@ -1218,6 +1331,21 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
     case EVFILT_READ:
     case EVFILT_WRITE: {
       int fd = static_cast<int>(k.kev.ident);
+      // Readiness looked at again at delivery, as XNU's filters do (filt_soread): the
+      // activation is from an epoll wakeup that another thread may have consumed since
+      // (libinfo's shared mDNSResponder connection read by a sibling search thread, then
+      // DNSServiceProcessResult blocked in read until the daemon's 30 s timeout).
+      struct pollfd pf{fd, static_cast<short>(k.kev.filter == EVFILT_READ ? (POLLIN | POLLRDHUP) : POLLOUT), 0};
+      int polled;
+      do polled = poll(&pf, 1, 0);
+      while (polled < 0 && errno == EINTR);
+      // Anything else that fails the poll itself (EFAULT, ENOMEM) says nothing about the fd:
+      // delivered as before, on the epoll wakeup that activated it.
+      if (polled == 0) {
+        k.active = false;
+        epoll_arm(i);  // not delivered: still enabled, waits for the next readiness
+        return false;
+      }
       int avail = 0;
       if (k.kev.filter == EVFILT_READ) {
         if (ioctl(fd, FIONREAD, &avail) != 0) {
@@ -1370,34 +1498,51 @@ int collect(int kq, Kev* out, int max, uint64_t* data_top, uint64_t data_bottom,
             int manager = -1) {
   int cands[128];
   int nc = 0;
-  for (uint16_t cur = g_kqs[kq].knote_head; cur && nc < 128; cur = g_knotes[cur - 1].kq_next) {
-    int i = cur - 1;
-    Knote& k = g_knotes[i];
-    if (!k.enabled || !k.active || k.busy) continue;
-    if (manager >= 0 && is_manager(k.kev.qos) != (manager == 1)) continue;
-    cands[nc++] = i;
-  }
   int n = 0;
-  for (int ci = 0; ci < nc && n < max; ++ci) {
-    int i = cands[ci];
-    Knote& k = g_knotes[i];
-    if (!k.used || k.kq != kq || !k.enabled || !k.active || k.busy) continue;
-    if (manager >= 0 && is_manager(k.kev.qos) != (manager == 1)) continue;
-    // Busy while produced: produce may drop g_lock (to receive a message), and the knote
-    // must not be delivered twice or deleted under it.
-    k.busy = true;
-    bool got = produce(i, &out[n], data_top, data_bottom, stack_data);
-    g_knotes[i].busy = false;
-    if (got) { g_knotes[i].delivered++; record('E', kq, out[n]); ++n; }
-    if (g_knotes[i].used && g_knotes[i].dying) {
-      drop(i);
-      try_reclaim_closed_kq(kq);
+  // A full batch can deliver nothing: descriptors drained since they became readable (produce
+  // looks again), a port found empty, a process watch with no notes, a stale workloop thread
+  // request. The knotes after it may still be ready, and their wakeup is already spent, so
+  // the scan goes on while a batch empties itself. A pass counts the candidates it took out
+  // of the scan (no longer active, enabled or there); the next batch starts past them. One
+  // that stays active undelivered (a port that a message reached meanwhile, a workloop
+  // request held by a foreign drain owner) is no progress, so a batch of those alone stops
+  // the loop: each further pass has taken knotes out, which only a new activation, from
+  // another thread while produce dropped g_lock, puts back.
+  bool again;
+  do {
+    nc = 0;
+    for (uint16_t cur = g_kqs[kq].knote_head; cur && nc < 128; cur = g_knotes[cur - 1].kq_next) {
+      int i = cur - 1;
+      Knote& k = g_knotes[i];
+      if (!k.enabled || !k.active || k.busy) continue;
+      if (manager >= 0 && is_manager(k.kev.qos) != (manager == 1)) continue;
+      cands[nc++] = i;
     }
-    if (g_busy_waiters > 0) {
-      g_busy_seq.fetch_add(1, std::memory_order_release);
-      queue_wake(&g_busy_seq, true);
+    int progress = 0;
+    for (int ci = 0; ci < nc && n < max; ++ci) {
+      int i = cands[ci];
+      Knote& k = g_knotes[i];
+      if (!k.used || k.kq != kq || !k.enabled || !k.active || k.busy) continue;
+      if (manager >= 0 && is_manager(k.kev.qos) != (manager == 1)) continue;
+      // Busy while produced: produce may drop g_lock (to receive a message), and the knote
+      // must not be delivered twice or deleted under it.
+      k.busy = true;
+      bool got = produce(i, &out[n], data_top, data_bottom, stack_data);
+      g_knotes[i].busy = false;
+      if (got) { g_knotes[i].delivered++; record('E', kq, out[n]); ++n; }
+      else if (!g_knotes[i].used || g_knotes[i].dying || !g_knotes[i].enabled || !g_knotes[i].active)
+        ++progress;
+      if (g_knotes[i].used && g_knotes[i].dying) {
+        drop(i);
+        try_reclaim_closed_kq(kq);
+      }
+      if (g_busy_waiters > 0) {
+        g_busy_seq.fetch_add(1, std::memory_order_release);
+        queue_wake(&g_busy_seq, true);
+      }
     }
-  }
+    again = n == 0 && nc == 128 && progress > 0;
+  } while (again);
   return n;
 }
 
@@ -1932,6 +2077,25 @@ void fd_replaced(int fd) {
   }
 }
 
+// Network cleanup can acquire locks ordered before g_lock. Reserve the
+// number instead of holding g_lock across that cleanup or the host syscall.
+FdReplacement::FdReplacement(int fd) : fd_(fd) {
+  if (fd < 0) return;
+  KevHold h;
+  g_replacing.push_back(fd);
+}
+
+FdReplacement::~FdReplacement() {
+  if (fd_ < 0) return;
+  KevHold h;
+  for (int& fd : g_replacing) {
+    if (fd != fd_) continue;
+    fd = g_replacing.back();
+    g_replacing.pop_back();
+    break;
+  }
+}
+
 int fd_closed(int fd) {
   if (fd < 0) return 0;
   if (fd < kEdgeFdMin && fd < kSockBits && !ever_tracked_fd(fd)) return 0;
@@ -1942,8 +2106,7 @@ int fd_closed(int fd) {
     for (int i = 0; i < g_knote_end; ++i) {
       auto& k = g_knotes[i];
       if (!k.used || k.edge_fd != fd) continue;
-      if (int err = watch_edge(i)) return err;
-      epoll_ctl(g_epoll, EPOLL_CTL_DEL, fd, nullptr);
+      if (int err = watch_edge(i, fd)) return err;
       break;
     }
   }
@@ -1969,8 +2132,16 @@ int fd_closed(int fd) {
   return 0;
 }
 
+void before_fork() { g_edge_lock.lock(); }
+
+void after_fork(bool child) {
+  if (child) new (&g_edge_lock) Lock();
+  else g_edge_lock.unlock();
+}
+
 void reset_after_fork() {
   new (&g_lock) Lock();
+  new (&g_edge_lock) Lock();
   g_kev_wakes = nullptr;
   g_busy_waiters = 0;
   for (auto& w : g_sock_connecting)
@@ -1983,42 +2154,61 @@ void reset_after_fork() {
   g_timer_wake_mono_ns = UINT64_MAX;
   for (auto& w : g_ever_tracked_fd)
     if (w.load(std::memory_order_relaxed)) w.store(0, std::memory_order_relaxed);
-  // Only what the parent used is written: the tables are megabytes, and a page that is
-  // written becomes this process's own (every guest process is a fork of its parent).
-  for (int i = 0; i < g_knote_end; ++i) {
-    if (g_knotes[i].used) {
-      if (g_knotes[i].edge_fd >= 0) close(g_knotes[i].edge_fd);
-      g_knotes[i] = {};
-    }
-    if (g_wl_waiters[i]) g_wl_waiters[i] = 0;
-  }
-  g_knote_end = 0;
-  g_free_knote_hint = 0;
-  for (auto entry : g_queue_fds) close(entry.fd);
-  g_queue_fds.clear();
-  for (int i = 0; i < g_kq_end; ++i) {
-    Kq& q = g_kqs[i];
-    if (!q.used) continue;
-    q.used = false;
-    q.workq = false;
-    q.fd = -1;
-    q.knote_head = 0;
-    q.active_refs = 0;
-    q.waiters.store(0, std::memory_order_relaxed);
-    q.wl_id = 0;
-    q.servicing = false;
-    q.servicer = 0;
-    q.requested = false;
-    q.wl_qos = 0;
-    q.owner = 0;
-    q.held = false;
-  }
-  if (g_kq_end > 0) {
-    for (auto& v : g_wl_hash)
-      if (v) v = 0;
+  for (int i = 0; i < g_edge_fd_count; ++i) close(g_edge_fds[i]);
+  g_edge_fd_count = 0;
+  const pid_t pid = getpid();
+  const bool forked = (pid != g_tables_pid);
+  g_tables_pid = pid;
+  if (forked && g_tables_wipe_on_fork) {
+    // MADV_WIPEONFORK already reset g_t's tables to clean zero pages without touching the
+    // parent's PTEs.
+    g_knote_end = 0;
+    g_free_knote_hint = 0;
     g_wl_tombstones = 0;
     g_kq_end = 0;
+  } else {
+    const size_t bytes = (sizeof(Tables) + 4095u) & ~size_t{4095};
+    if (madvise(g_t, bytes, MADV_DONTNEED) == 0) {
+      g_knote_end = 0;
+      g_free_knote_hint = 0;
+      g_wl_tombstones = 0;
+      g_kq_end = 0;
+    } else {
+      // Fallback if MADV_DONTNEED fails: clear only the ranges this process used.
+      for (int i = 0; i < g_knote_end; ++i) {
+        if (g_knotes[i].used) g_knotes[i] = {};
+        if (g_wl_waiters[i]) g_wl_waiters[i] = 0;
+      }
+      g_knote_end = 0;
+      g_free_knote_hint = 0;
+      for (int i = 0; i < g_kq_end; ++i) {
+        Kq& q = g_kqs[i];
+        if (!q.used) continue;
+        q.used = false;
+        q.workq = false;
+        q.fd = -1;
+        q.knote_head = 0;
+        q.active_refs = 0;
+        q.waiters.store(0, std::memory_order_relaxed);
+        q.wl_id = 0;
+        q.servicing = false;
+        q.servicer = 0;
+        q.requested = false;
+        q.wl_qos = 0;
+        q.owner = 0;
+        q.held = false;
+      }
+      if (g_kq_end > 0) {
+        for (auto& v : g_wl_hash)
+          if (v) v = 0;
+        g_wl_tombstones = 0;
+        g_kq_end = 0;
+      }
+    }
   }
+  for (auto entry : g_queue_fds) close(entry.fd);
+  g_queue_fds.clear();
+  g_replacing.clear();
   g_workq_kq = -1;
   if (g_epoll >= 0) close(g_epoll);
   g_epoll = -1;
@@ -2151,6 +2341,7 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
   }
   int kq;
   int out = 0;
+  int change_error = 0;
   bool closed = false;
   bool is_workq = false;
   bool done_now = false;
@@ -2171,11 +2362,17 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
       int err = apply(kq, ch);
       if ((err || (ch.flags & EV_RECEIPT)) && out < nevents) {
         Kev e = ch;
-        e.flags = EV_ERROR;
+        e.flags |= EV_ERROR;
         e.data = err;
         store(a[3] + static_cast<uint64_t>(out) * stride(which), which, e);
         ++out;
       } else if (err) {
+        // Without room for EV_ERROR, a failed registration (including a
+        // reserved dup destination) must not look like a successful add.
+        if (nevents == 0) {
+          change_error = err;
+          break;
+        }
         ILOG(kMissing, "kevent change ident %llu filter %d: errno %d", (unsigned long long)ch.ident, ch.filter, err);
       }
     }
@@ -2187,6 +2384,7 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
     }
   }
   if (done_now) {
+    if (change_error) return trap::Sys::fail(change_error);
     if (closed && !out) return trap::Sys::fail(d::EBADF_);
     return trap::Sys::ok(static_cast<uint64_t>(out));
   }
@@ -2225,12 +2423,16 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
         is_closed = true;
       } else {
         int max = nevents < 64 ? nevents : 64;
+        // The wait's sequence is taken before collecting: produce can drop g_lock (a Mach
+        // lookup), and a knote activated meanwhile may be one this pass has already looked
+        // at (a drained descriptor, armed again) or not taken; its activation then ends
+        // the wait at once and the queue is looked at again.
+        seq = g_kqs[kq].seq.load(std::memory_order_relaxed);
         n = collect(kq, evs, max, data_top ? &data_top : nullptr, data_bottom, flags & KEVENT_FLAG_STACK_DATA);
         if (n == 0) {
           if (g_kqs[kq].fd == -2) {
             is_closed = true;
           } else if (timeout_ns != 0) {
-            seq = g_kqs[kq].seq.load(std::memory_order_relaxed);
             g_kqs[kq].waiters.fetch_add(1, std::memory_order_relaxed);
             will_wait = true;
           }

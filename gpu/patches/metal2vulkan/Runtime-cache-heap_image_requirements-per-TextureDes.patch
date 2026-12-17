@@ -12,10 +12,10 @@ synchronous Vulkan format and memory-requirement calls.
  2 files changed, 31 insertions(+), 11 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 0249c6c56b593d03d8cc0bb2c98219a9d466348a..7cd684dcf1551188420ca16e14b2128967c7a315 100644
+index 5bf1cf7286b3b551cc3f3fcaa951b8eed3485a30..47d1ce3e62de6ade9dd77a7a607df8f9f6e4b5e9 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -365,6 +365,11 @@ pub(crate) struct Core {
+@@ -371,6 +371,11 @@ pub(crate) struct Core {
      /// The device's `bufferImageGranularity`, which a heap texture's size and alignment are
      /// rounded to.
      pub(crate) granularity: u64,
@@ -27,7 +27,7 @@ index 0249c6c56b593d03d8cc0bb2c98219a9d466348a..7cd684dcf1551188420ca16e14b21289
      /// For the device tests: how many more Private allocations of the Private type fail as out
      /// of device memory, before the driver is called.
      #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-@@ -1280,6 +1285,7 @@ impl Device {
+@@ -1292,6 +1297,7 @@ impl Device {
              max_block_len,
              max_allocations,
              granularity,
@@ -36,10 +36,10 @@ index 0249c6c56b593d03d8cc0bb2c98219a9d466348a..7cd684dcf1551188420ca16e14b21289
              fail_private: std::sync::atomic::AtomicU32::new(0),
              #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 57232732d91734fb41c5ab9e12c2eecd57e27f47..35bf957361a4b9325d7603076f34e93621187eb8 100644
+index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..ba4afa70280cefa2f6eaa0448df22046a2dc2a2e 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -103,7 +103,7 @@ pub enum StorageMode {
+@@ -104,7 +104,7 @@ pub enum StorageMode {
  
  /// `MTLTextureDescriptor`: the fields the runtime reads.
  #[non_exhaustive]
@@ -48,7 +48,7 @@ index 57232732d91734fb41c5ab9e12c2eecd57e27f47..35bf957361a4b9325d7603076f34e936
  pub struct TextureDescriptor {
      /// `textureType`. A `TextureBuffer` is made over a buffer alone ([`Buffer::new_texture`]).
      pub texture_type: TextureType,
-@@ -1704,22 +1704,36 @@ impl Device {
+@@ -1706,22 +1706,36 @@ impl Device {
          &self,
          descriptor: &TextureDescriptor,
      ) -> Result<(vk::MemoryRequirements, bool), Error> {

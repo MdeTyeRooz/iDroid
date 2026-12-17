@@ -51,107 +51,12 @@ final class AudioLink {
     private android.content.Context app;
     private volatile int latencyMs;
 
-    /*
-     * The audio link follows the guest system, not the panel Activity. The guest keeps running
-     * in the background under BackgroundService (timers, notifications and audio all continue),
-     * so stopping this link in Activity.onStop left the guest playing into a closed pipe: no
-     * sound once the user switched to another app or locked the screen.
-     *
-     * One process-wide link is kept and reused across Activity recreation. It is bound to the
-     * boot that created it (its socket path): obtain() replaces it when that path changes, so a
-     * restart or a device switch can never leave a reader stuck on the old device's audio or two
-     * readers on the same socket. obtain() and stopLive() are synchronized: returning to the
-     * panel during startup cannot hand out a second reader for a boot already being served.
-     * The link is stopped only when the guest system actually ends (Kernel.onEnd, a failed boot,
-     * or a device switch).
-     */
-    private static AudioLink live;  // guarded by AudioLink.class
-    private File livePath;          // the boot's socket path this instance was created for
-    private int boot = Integer.MIN_VALUE;  // the generation whose guest this reader serves
-
-    /** The process-wide link for path, bound to the current boot's generation. */
-    static synchronized AudioLink obtain(android.content.Context app, File path) {
-        return obtain(app, path, Kernel.generation());
-    }
-
-    /**
-     * The process-wide link for path and boot. A reader is tied to the generation it was
-     * acquired for, so a guest that is on its way out can only retire its own reader — never
-     * one already captured for the boot that replaces it.
-     */
-    static synchronized AudioLink obtain(android.content.Context app, File path, int boot) {
-        AudioLink a = live;
-        if (a == null || !a.isRunning() || !path.equals(a.livePath) || a.boot != boot) {
-            if (a != null) a.stop();  // a stale link from a previous boot/device
-            a = new AudioLink();
-            a.livePath = path;
-            a.boot = boot;
-            live = a;
-        }
-        return a;
-    }
-
-    /** Stops and forgets the process-wide link when the guest system ends. */
-    static synchronized void stopLive() {
-        AudioLink a = live;
-        if (a == null) return;
-        live = null;  // forget first: a concurrent obtain() must not be handed a dying link
-        a.stop();
-    }
-
-    /**
-     * Retire the reader only if it still serves boot. An exiting guest must not stop a
-     * reader that has already been captured for the boot replacing it: that reader's start()
-     * would then find running == false and silently leave the new guest without sound.
-     */
-    static synchronized void stopLive(int boot) {
-        AudioLink a = live;
-        if (a == null || a.boot != boot) return;
-        live = null;
-        a.stop();
-    }
-
-    /**
-     * Rebuild a live link so a change to the effects preference takes effect on the current
-     * track, not only on the next boot. The old reader is stopped first (closing its socket),
-     * then a fresh one is created and started on the same boot's path: never two readers at once.
-     * No-op while the guest is off, when there is no track to change.
-     */
-    static void reapplyEffects(android.content.Context app) {
-        if (app == null) return;
-        java.io.File path = socketPath(app);
-        AudioLink a;
-        synchronized (AudioLink.class) {
-            a = live;
-            if (a == null || !a.isRunning() || !path.equals(a.livePath)) return;
-            live = null;
-            a.stop();
-        }
-        AudioLink next = obtain(app, path);
-        next.start(app, path);
-    }
-
-    private boolean isRunning() {
-        return running;
-    }
-
     /**
      * Current end-to-end speaker output latency in milliseconds while audio is actively playing,
      * or 0 while silent. Used by HapticLink to keep concurrent haptics aligned with sound.
      */
     int outputLatencyMs() {
         return latencyMs;
-    }
-
-    /**
-     * The latency accessor HapticLink binds to. It follows whichever link is currently live,
-     * so reapplyEffects() swapping the reader for a new one keeps haptics in sync with sound
-     * instead of reading zero from the retired instance.
-     */
-    static int liveLatencyMs() {
-        AudioLink a;
-        synchronized (AudioLink.class) { a = live; }
-        return a == null ? 0 : a.outputLatencyMs();
     }
 
     /** Whether the user opted in to system audio effects (normal mixer) for guest audio. */
@@ -205,6 +110,7 @@ final class AudioLink {
         raiseAudioPriority();
         byte[] header = new byte[16];
         AudioTimestamp ts = new AudioTimestamp();
+        int attempt = 0;
         while (running) {
             AudioTrack track = null;
             try (HostSocket s = HostSocket.connect(path)) {
@@ -245,6 +151,8 @@ final class AudioLink {
                 // Start as soon as the cushion is queued. A short alert may never fill the
                 // whole track, which is the default start threshold on streaming tracks.
                 if (Build.VERSION.SDK_INT >= 31) track.setStartThresholdInFrames(target);
+                // Reset retry backoff only after format validation and AudioTrack init succeed.
+                attempt = 0;
                 int maxLagBytes = Math.max(bufBytes, rate * MAX_LAG_MS / 1000 * frame);
                 int keepBytes = (target + rate * 15 / 1000) * frame;
                 byte[] buf = new byte[Math.max(frame, rate / 100 * frame)];  // up to 10 ms per read
@@ -416,7 +324,7 @@ final class AudioLink {
                 if (track != null) track.release();
             }
             try {
-                Thread.sleep(500);
+                Thread.sleep(BootWait.retryDelayMs(attempt++, 500));
             } catch (InterruptedException e) {
                 return;
             }

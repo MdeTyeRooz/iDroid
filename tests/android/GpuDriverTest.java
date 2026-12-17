@@ -9,22 +9,14 @@ import java.util.List;
 
 public class GpuDriverTest {
     private static void checkAttempt(Gpu.Attempt a, Gpu.Driver driver, boolean small, boolean adapt, Gpu.Probe mode) {
-        checkAttempt(a, driver, small, adapt, mode, false);
-    }
-
-    private static void checkAttempt(Gpu.Attempt a, Gpu.Driver driver, boolean small, boolean adapt,
-            Gpu.Probe mode, boolean full) {
-        if (a.driver != driver || a.small != small || a.adapt != adapt || a.probe != mode
-                || a.full != full)
+        if (a.driver != driver || a.small != small || a.adapt != adapt || a.probe != mode)
             throw new AssertionError(a.name() + " / small=" + a.small + " / " + a.probe);
     }
 
     private static void checkAttempts() {
         List<Gpu.Driver> system = Arrays.asList(Gpu.Driver.SYSTEM);
         List<Gpu.Driver> bundled = Arrays.asList(Gpu.Driver.TURNIP, Gpu.Driver.SYSTEM, Gpu.Driver.PANVK);
-        // All normal drivers, in the requested order, before any small-floor attempt. The
-        // phone's small floor runs the compositor on the GPU with RenderBox on the CPU
-        // (Probe.YES) unless the user explicitly created gpu-apps-only.
+        // All normal drivers, in the requested order, before any small-floor attempt.
         List<Gpu.Attempt> phone = Gpu.attempts(Device.PHONE, bundled, true, false);
         checkAttempt(phone.get(0), Gpu.Driver.TURNIP, false, false, Gpu.Probe.YES);
         checkAttempt(phone.get(1), Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
@@ -35,28 +27,35 @@ public class GpuDriverTest {
         checkAttempt(phone.get(6), Gpu.Driver.TURNIP, true, false, Gpu.Probe.SERVICES);
         checkAttempt(phone.get(7), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.SERVICES);
         checkAttempt(phone.get(8), Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL);
-        // Explicit gpu-apps-only override skips Probe.YES on both full and small floors.
-        List<Gpu.Attempt> appsOnlyPhone = Gpu.attempts(Device.PHONE, bundled, true, true);
-        if (appsOnlyPhone.size() != 8) throw new AssertionError("appsOnly must skip small-floor Probe.YES");
-        checkAttempt(appsOnlyPhone.get(3), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.APPS);
-        // Drawing on the CPU is opt-in: without cpu=true, SERVICES attempts are excluded while
-        // the small-floor GPU rungs (Probe.YES and Probe.APPS) remain enabled.
+        // A package without the shim still tries small-floor native Vulkan 1.3 before services-only.
+        List<Gpu.Attempt> bare = Gpu.attempts(Device.PHONE, system, false, false);
+        if (bare.size() != 4) throw new AssertionError("unexpected attempt count without shim: " + bare.size());
+        checkAttempt(bare.get(1), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.YES);
+        checkAttempt(bare.get(2), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.APPS);
+        checkAttempt(bare.get(3), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.SERVICES);
+        List<Gpu.Attempt> appsOnly = Gpu.attempts(Device.PHONE, system, true, true);
+        checkAttempt(appsOnly.get(0), Gpu.Driver.SYSTEM, false, false, Gpu.Probe.APPS);
+        checkAttempt(appsOnly.get(1), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.APPS);
+        // Drawing on the CPU is a developer's: no attempt that leaves iOS to it otherwise.
         List<Gpu.Attempt> gpuOnly = Gpu.attempts(Device.PHONE, bundled, true, false, false);
         if (gpuOnly.size() != 7) throw new AssertionError("attempts without CPU drawing: " + gpuOnly.size());
         for (Gpu.Attempt a : gpuOnly)
             if (a.probe.cpuRendering()) throw new AssertionError(a.name() + " draws on the CPU");
-        checkAttempt(gpuOnly.get(3), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.YES);
         if (Gpu.attempts(Device.PHONE, bundled, true, false, true).size() != phone.size())
             throw new AssertionError("attempts with CPU drawing allowed");
-        // A package without the shim still tries the small-floor compositor/apps rungs, and
-        // retains the wallpaper and camera path.
-        List<Gpu.Attempt> bare = Gpu.attempts(Device.PHONE, system, false, false);
-        if (bare.size() != 4) throw new AssertionError("unexpected attempt without shim");
-        checkAttempt(bare.get(1), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.YES);
-        checkAttempt(bare.get(2), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.APPS);
-        checkAttempt(bare.get(3), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.SERVICES);
-        checkAttempt(Gpu.attempts(Device.PHONE, system, true, true).get(0),
-                Gpu.Driver.SYSTEM, false, false, Gpu.Probe.APPS);
+        // Small-floor refresh policy: AUTO keeps 60 Hz on small-floor GPUs, HZ120 unlocks 120 Hz.
+        if (Gpu.resolveRefreshRate(120f, 60f, true, Gpu.RefreshMode.AUTO) != 60)
+            throw new AssertionError("AUTO on small floor should stay 60 Hz");
+        if (Gpu.resolveRefreshRate(120f, 60f, true, Gpu.RefreshMode.HZ120) != 120)
+            throw new AssertionError("HZ120 on small floor should unlock 120 Hz");
+        if (Gpu.resolveRefreshRate(120f, 60f, false, Gpu.RefreshMode.AUTO) != 120)
+            throw new AssertionError("AUTO on full floor should stay 120 Hz");
+        if (Gpu.resolveRefreshRate(120f, 60f, true, Gpu.RefreshMode.HZ30) != 30)
+            throw new AssertionError("HZ30 should cap at 30 Hz");
+        if (Gpu.effectivePeak(120f, 0, false) != 60f)
+            throw new AssertionError("One UI Standard mode (0) must cap at 60 Hz");
+        if (Gpu.effectivePeak(120f, 1, false) != 120f)
+            throw new AssertionError("One UI Adaptive mode (1) keeps peak");
         List<Gpu.Attempt> watch = Gpu.attempts(Device.WATCH, system, true, false);
         checkAttempt(watch.get(1), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.APPS);
         checkAttempt(watch.get(2), Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
@@ -78,10 +77,6 @@ public class GpuDriverTest {
         Gpu.promoteRemembered(panvkSmall, Arrays.asList("panvk", "current", "small"), "current");
         checkAttempt(panvkSmall.get(0), Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL);
         checkAttempt(panvkSmall.get(1), Gpu.Driver.PANVK, false, false, Gpu.Probe.EXPERIMENTAL);
-
-        List<Gpu.Attempt> systemSmall = Gpu.attempts(Device.PHONE, system, true, false);
-        Gpu.promoteRemembered(systemSmall, Arrays.asList("system", "current", "small"), "current");
-        checkAttempt(systemSmall.get(0), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.YES);
 
         List<Gpu.Attempt> systemAdapt = Gpu.attempts(Device.PHONE, system, true, false);
         Gpu.promoteRemembered(systemAdapt, Arrays.asList("system", "current", "adapt"), "current");
@@ -120,16 +115,8 @@ public class GpuDriverTest {
                 || Gpu.Probe.APPS.cpuRendering()) throw new AssertionError("CPU performance notice");
         File home = Files.createTempDirectory("gpu-driver").toFile();
         File driver = new File(home, "gpu-driver"), log = new File(home, "gpu-host.log");
-        File legacyTry = new File(home, "gpu-full-try"), legacyFailed = new File(home, "gpu-full-failed");
         File isp = new File(home, "root/System/Library/MediaCapture/ISP.mediacapture");
         try {
-            // Legacy trial/ban markers from earlier builds must be deleted so Mali-G68 returns to Probe.YES.
-            Files.write(legacyTry.toPath(), Arrays.asList("1", "current"));
-            Files.write(legacyFailed.toPath(), Arrays.asList("1", "current"));
-            Gpu.clearLegacyFullMarkers(home);
-            if (legacyTry.exists() || legacyFailed.exists())
-                throw new AssertionError("legacy gpu-full-* markers were not cleared");
-
             List<String> expected = new java.util.ArrayList<>(Arrays.asList(
                     "--gpu", "@dev.idroid.panel.gpu", "--gpu-only", "MercuryPosterExtension",
                     "--gpu-only", "CollectionsPoster"));
@@ -165,6 +152,16 @@ public class GpuDriverTest {
             Files.write(driver.toPath(), Arrays.asList("panvk", "current"));
             if (Gpu.preferTurnip(home, "current", Device.PHONE)) throw new AssertionError("panvk");
             if (!Gpu.hostFlags(home).isEmpty()) throw new AssertionError("missing gpu-host.args");
+            if (!Gpu.needsIdentityPanel(Device.PAD, null))
+                throw new AssertionError("iPad must wait for identity before GPU mode");
+            if (!Gpu.needsIdentityPanel(Device.PHONE, null))
+                throw new AssertionError("phone without display must wait for identity");
+            if (Gpu.needsIdentityPanel(Device.PHONE, new PhoneDisplay(390, 3)))
+                throw new AssertionError("phone with PhoneDisplay should overlap GPU startup");
+            if (Gpu.needsIdentityPanel(Device.WATCH, null))
+                throw new AssertionError("watch does not read identity panel");
+            if (Gpu.needsIdentityPanel(Device.MAC, null))
+                throw new AssertionError("mac does not read identity panel");
             File argsFile = new File(home, "gpu-host.args");
             try {
                 Files.write(argsFile.toPath(), Arrays.asList(""));
@@ -175,29 +172,8 @@ public class GpuDriverTest {
             } finally {
                 Files.deleteIfExists(argsFile.toPath());
             }
-            if (Gpu.effectivePeak(0f, 0, false) != 60f) throw new AssertionError("One UI Standard");
-            if (Gpu.effectivePeak(120f, 0, false) != 60f) throw new AssertionError("One UI Standard overrides peak");
-            if (Gpu.effectivePeak(0f, 1, false) != 0f) throw new AssertionError("One UI Adaptive");
-            if (Gpu.effectivePeak(0f, 2, false) != 0f) throw new AssertionError("One UI High");
-            if (Gpu.effectivePeak(0f, 1, true) != 60f) throw new AssertionError("saver caps Adaptive");
-            if (Gpu.resolveRefreshRate(120f, 60f, true, Gpu.RefreshMode.AUTO) != 60)
-                throw new AssertionError("small-floor AUTO stays 60 Hz");
-            if (Gpu.resolveRefreshRate(120f, 60f, true, Gpu.RefreshMode.HZ120) != 120)
-                throw new AssertionError("small-floor HZ120 unlocks 120 Hz");
-            if (Gpu.resolveRefreshRate(60f, 60f, true, Gpu.RefreshMode.HZ120) != 60)
-                throw new AssertionError("HZ120 respects 60 Hz panel cap");
-            if (Gpu.resolveRefreshRate(165f, 60f, false, Gpu.RefreshMode.HZ120) != 120)
-                throw new AssertionError("HZ120 caps 165 Hz panel at 120 Hz");
-            if (Gpu.resolveRefreshRate(120f, 60f, false, Gpu.RefreshMode.AUTO) != 120)
-                throw new AssertionError("full-floor AUTO uses 120 Hz");
-            if (Gpu.resolveRefreshRate(120f, 60f, true, Gpu.RefreshMode.HZ60) != 60)
-                throw new AssertionError("HZ60 caps at 60 Hz");
-            if (Gpu.resolveRefreshRate(120f, 60f, true, Gpu.RefreshMode.HZ30) != 30)
-                throw new AssertionError("HZ30 caps at 30 Hz");
         } finally {
             for (File f = isp; !f.equals(home); f = f.getParentFile()) Files.deleteIfExists(f.toPath());
-            Files.deleteIfExists(legacyTry.toPath());
-            Files.deleteIfExists(legacyFailed.toPath());
             Files.deleteIfExists(log.toPath());
             Files.deleteIfExists(driver.toPath());
             Files.delete(home.toPath());

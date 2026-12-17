@@ -10,7 +10,6 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -211,12 +210,6 @@ uint64_t g_ram_size = 0;
 uint64_t g_client = 0, g_key = 0;
 int g_region_fd = -1;
 std::vector<int> g_idle, g_busy;  // its connections
-// Connections whose handshake is in flight: not g_busy yet, but the client's close shuts
-// them down too (the handshake holds no lock that close needs).
-std::vector<int> g_connecting;
-// One connection made at a time (the client's first open must not race another's), but
-// never held across the client's close, which takes g_lock alone.
-std::mutex g_connect_lock;
 uint32_t g_generation = 0;        // bumped at the client's end: a connection of before is stale
 std::map<uint64_t, uint64_t> g_blocks;  // region offset -> bytes, mapped in the window
 int g_opens = 0;  // the 'RGFX' connections this process holds
@@ -331,68 +324,32 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
 // A connection of this process's client for one call, the client opened at the first.
 // When require_open is true, returns -2 if the shared client has no open contexts (g_opens == 0).
 int take_connection(uint32_t* generation, bool require_open = false) {
-  {
-    std::lock_guard<std::mutex> hold(g_lock);
-    if (require_open && g_opens == 0) return -2;
-    *generation = g_generation;
-    if (!g_idle.empty()) {
-      int fd = g_idle.back();
-      g_idle.pop_back();
-      g_busy.push_back(fd);
-      return fd;
-    }
+  std::lock_guard<std::mutex> hold(g_lock);
+  if (require_open && g_opens == 0) return -2;
+  *generation = g_generation;
+  if (!g_idle.empty()) {
+    int fd = g_idle.back();
+    g_idle.pop_back();
+    g_busy.push_back(fd);
+    return fd;
   }
-  // The handshake below waits for the host's reply, so it holds no lock that the
-  // client's close needs: that close is what shuts it down (g_connecting).
-  std::lock_guard<std::mutex> making(g_connect_lock);
-  uint64_t client = 0, key = 0;
-  {
-    std::lock_guard<std::mutex> hold(g_lock);
-    if (*generation != g_generation) return -2;
-    if (!g_idle.empty()) {
-      int fd = g_idle.back();
-      g_idle.pop_back();
-      g_busy.push_back(fd);
-      return fd;
-    }
-    client = g_client;
-    key = g_key;
-  }
-  const int fd = dial();
+  int fd = dial();
   if (fd < 0) {
     logf("ikernel: the GPU's host at %s is gone (errno %d)", g_host.c_str(), errno);
     return -1;
   }
-  {
-    std::lock_guard<std::mutex> hold(g_lock);
-    if (*generation != g_generation) {
-      ::close(fd);
-      return -2;
-    }
-    g_connecting.push_back(fd);
-  }
   gpulink::Request rq{};
   rq.magic = gpulink::kMagic;
-  rq.op = client ? gpulink::kAttach : gpulink::kOpen;
-  rq.client = client;
-  rq.key = key;
+  rq.op = g_client ? gpulink::kAttach : gpulink::kOpen;
+  rq.client = g_client;
+  rq.key = g_key;
   gpulink::Reply rp{};
   std::vector<uint8_t> bytes;
   int region = -1;
-  const bool answered = exchange(fd, rq, nullptr, rp, bytes, &region);
-  std::lock_guard<std::mutex> hold(g_lock);
-  auto it = std::find(g_connecting.begin(), g_connecting.end(), fd);
-  if (it != g_connecting.end()) g_connecting.erase(it);
-  if (!answered || rp.result != 0 || (!client && region < 0)) {
+  if (!exchange(fd, rq, nullptr, rp, bytes, &region) || rp.result != 0 || (!g_client && region < 0)) {
     if (region >= 0) ::close(region);
     ::close(fd);
     return -1;
-  }
-  if (*generation != g_generation) {
-    // The client ended under the handshake: this connection is of no one's.
-    if (region >= 0) ::close(region);
-    ::close(fd);
-    return -2;
   }
   if (!g_client) {
     g_client = rp.client;
@@ -424,11 +381,8 @@ void give_connection(int fd, uint32_t generation, bool good) {
 void end_client() {
   for (int fd : g_idle) ::close(fd);
   g_idle.clear();
-  // A call in flight holds its connection, and closes it as it returns. A handshake in
-  // flight is shut down the same way: its owner sees the end and gives the connection up.
+  // A call in flight holds its connection, and closes it as it returns.
   for (int fd : g_busy) shutdown(fd, SHUT_RDWR);
-  for (int fd : g_connecting) shutdown(fd, SHUT_RDWR);
-  g_connecting.clear();
   if (g_region_fd >= 0) ::close(g_region_fd);
   g_region_fd = -1;
   g_client = g_key = 0;
@@ -539,8 +493,8 @@ void tell_gone_ports() {
   if (fd >= 0) give_plain(fd, true);
 }
 
-int32_t host_method(uint32_t selector, std::span<const uint64_t> in, std::string_view struct_in,
-                    uint64_t struct_out_max, std::span<uint64_t> out,
+int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, const std::string& struct_in,
+                    uint64_t struct_out_max, std::vector<uint64_t>& out,
                     std::vector<uint8_t>& struct_out, gpulink::Op op = gpulink::kMethod,
                     bool require_open = false) {
   const bool bad_args = in.size() > gpulink::kScalars || out.size() > gpulink::kScalars ||
@@ -558,10 +512,9 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, std::string
     uint64_t at = 0, length = 0;
     if (!iosurface::pages_for_gpu(static_cast<uint32_t>(in[4]), in[0], in[1], &at, &length))
       return kIOReturnUnsupported;
-    uint64_t more[8];
-    std::copy(in.begin(), in.end(), more);
-    more[6] = at;
-    more[7] = length;
+    std::vector<uint64_t> more(in);
+    more.push_back(at);
+    more.push_back(length);
     return host_method(selector, more, struct_in, struct_out_max, out, struct_out, op, require_open);
   }
   if (selector == kRgfxSelFree && in.size() == 1) {
@@ -675,7 +628,6 @@ bool use_host(const char* socket_path) {
 }
 
 bool present() { return g_present; }
-bool hosted() { return g_present && !g_host.empty(); }
 
 uint32_t surface_row_alignment() { return g_surface_rows; }
 
@@ -796,7 +748,6 @@ void reset_after_fork() {
   // The parent's client is the parent's: its connections are only closed here, which ends
   // nothing while the parent holds them, and its window's range is free again.
   new (&g_lock) std::mutex();
-  new (&g_connect_lock) std::mutex();
   new (&g_plain_lock) std::mutex();
   close_plain();  // also called on execve without a fork
   new (&g_ram_lock) std::mutex();
@@ -807,10 +758,8 @@ void reset_after_fork() {
   } else {
     for (int fd : g_idle) ::close(fd);
     for (int fd : g_busy) ::close(fd);
-    for (int fd : g_connecting) ::close(fd);
     g_idle.clear();
     g_busy.clear();
-    g_connecting.clear();
     if (g_region_fd >= 0) ::close(g_region_fd);
     g_region_fd = -1;
     g_client = g_key = 0;
@@ -824,12 +773,6 @@ void reset_after_fork() {
 int32_t method(uint32_t type, uint32_t selector, const std::vector<uint64_t>& in,
                const std::string& struct_in, uint64_t struct_out_max, std::vector<uint64_t>& out,
                std::vector<uint8_t>& struct_out) {
-  return method_view(type, selector, in, struct_in, struct_out_max, out, struct_out);
-}
-
-int32_t method_view(uint32_t type, uint32_t selector, std::span<const uint64_t> in,
-                    std::string_view struct_in, uint64_t struct_out_max, std::span<uint64_t> out,
-                    std::vector<uint8_t>& struct_out) {
   struct_out.clear();
   if (!g_present) return kIOReturnUnsupported;
 
@@ -943,11 +886,6 @@ uint64_t event_port_open() {
 
 int32_t event_method(uint64_t name, uint32_t selector, const std::vector<uint64_t>& in,
                      std::vector<uint64_t>& out) {
-  return event_method_view(name, selector, in, out);
-}
-
-int32_t event_method_view(uint64_t name, uint32_t selector, std::span<const uint64_t> in,
-                          std::span<uint64_t> out) {
   // reims-vgpu's kRgfxSharedEventMethodExport and kRgfxSharedEventMethodImport: the context,
   // the event's id and its listen queue's in; the device's status out, and the value for an
   // import.
@@ -963,8 +901,7 @@ int32_t event_method_view(uint64_t name, uint32_t selector, std::span<const uint
   }
   tell_gone_ports();
   std::vector<uint8_t> none;
-  const uint64_t args[] = {name, in[0], in[1], in[2]};
-  return host_method(0, args, {}, 0, out, none,
+  return host_method(0, {name, in[0], in[1], in[2]}, std::string(), 0, out, none,
                      exporting ? gpulink::kEventExport : gpulink::kEventImport);
 }
 
@@ -1005,12 +942,10 @@ void event_signal(uint64_t name, uint64_t value) { display_call(gpulink::kEventS
 
 gpulink::SwapResult swap_surface(uint32_t surface, uint64_t since_ns, uint64_t period_ns,
                                  uint64_t wait_name, uint64_t wait_value, uint32_t timeout_ms,
-                                 uint64_t signal_name, uint64_t signal_value, uint32_t swap,
-                                 uint64_t not_before_ns) {
+                                 uint64_t signal_name, uint64_t signal_value) {
   uint64_t out = 0;
-  const int32_t result = display_call(gpulink::kSwap, {surface, since_ns, period_ns, wait_name, wait_value,
-                                                       timeout_ms, signal_name, signal_value, swap, not_before_ns},
-                                      &out);
+  const int32_t result = display_call(gpulink::kSwap, {surface, since_ns, period_ns, wait_name,
+                                                       wait_value, timeout_ms, signal_name, signal_value}, &out);
   if (result == kIOReturnUnsupported) return gpulink::SwapResult::Separate;
   // A lost reply may follow a completed present. Do not replay it.
   if (result != 0 || !out) {
@@ -1021,41 +956,11 @@ gpulink::SwapResult swap_surface(uint32_t surface, uint64_t since_ns, uint64_t p
   return static_cast<gpulink::SwapResult>(out);
 }
 
-void frame_thread() {
-  if (g_host.empty()) return;
-  // A connection of its own: the display's is the swap thread's alone, and this is asked once
-  // a thread.
-  const int fd = dial();
-  if (fd < 0) return;
-  plain_call(fd, gpulink::kFrameThread, {static_cast<uint64_t>(syscall(SYS_gettid))});
-  ::close(fd);
-}
-
-bool present_surface(uint32_t surface, bool* copied, uint64_t since_ns, uint64_t period_ns, uint32_t swap,
-                     uint64_t not_before_ns) {
+bool present_surface(uint32_t surface, bool* copied, uint64_t since_ns, uint64_t period_ns) {
   uint64_t out = 0;
-  const bool shown =
-      display_call(gpulink::kPresent, {surface, since_ns, period_ns, swap, not_before_ns}, &out) == 0;
+  const bool shown = display_call(gpulink::kPresent, {surface, since_ns, period_ns}, &out) == 0;
   if (copied) *copied = shown && out == 1;
   return shown;
-}
-
-int shown(int* link, Shown* out, int max, uint32_t timeout_ms) {
-  if (g_host.empty()) return -1;
-  if (*link < 0) *link = dial();
-  if (*link < 0) return -1;
-  gpulink::Request rq{};
-  rq.magic = gpulink::kMagic;
-  rq.op = gpulink::kShown;
-  rq.in[rq.scalars_in++] = timeout_ms;
-  gpulink::Reply rp{};
-  std::vector<uint8_t> bytes;
-  if (!exchange(*link, rq, nullptr, rp, bytes)) return -1;
-  if (rp.result != 0) return -2;
-  int n = 0;
-  for (; n < max && static_cast<uint64_t>(n) < rp.out[0] && 3 * n + 3 < static_cast<int>(gpulink::kScalars); ++n)
-    out[n] = {static_cast<uint32_t>(rp.out[1 + 3 * n]), rp.out[2 + 3 * n], rp.out[3 + 3 * n]};
-  return n;
 }
 
 bool surface_ram(int* fd, uint64_t* size) {

@@ -8,6 +8,7 @@
 #include <signal.h>
 #include <unistd.h>
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -51,7 +52,7 @@ namespace {
 void usage() {
   fprintf(stderr,
           "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
-          "[--phone-display WxH@SCALE] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--glass-lead US] [--no-frame-pace] [--serial SERIAL] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
+          "[--phone-display WxH@SCALE] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--serial SERIAL] [--sileo] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
           "[--scratch DIR] [--pacga-trap] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
           "[--avc-decoder] [--hevc-decoder] "
           "/guest/program [args...]\n");
@@ -99,6 +100,7 @@ int main(int argc, char** argv) {
   const char* torch_socket = nullptr;
   const char* wifi_socket = nullptr;
   int first_pid = -1;
+  bool sileo_enabled = false;
   const char* envs[64];
   int nenv = 0;
   envs[nenv++] = "PATH=/usr/bin:/bin:/usr/sbin:/sbin";
@@ -163,12 +165,9 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--wifi-socket") && i + 1 < argc) wifi_socket = argv[++i];
     else if (!strcmp(argv[i], "--serial") && i + 1 < argc) iokit::set_serial(argv[++i]);
     else if (!strcmp(argv[i], "--refresh") && i + 1 < argc) {
-      // The panel's refresh rate. The framebuffer here reports no timing of its own, so Core
-      // Animation takes its display's beat from its default (60 a second) or from this
-      // variable of its render server's environment; its clients learn the rate from the
-      // server. Where the screen tells when each swap was on the glass, the beat keeps this
-      // rate and takes the screen's phase and exact period (kernel/iokit.cpp, the display's
-      // frame info).
+      // The panel's refresh rate. The framebuffer here reports no timing, so Core Animation
+      // takes its display's beat from its default (60 a second) or from this variable of its
+      // render server's environment; its clients learn the rate from the server.
       const int hz = atoi(argv[++i]);
       static char beat[40];
       if (hz >= 10 && hz <= 240) {
@@ -177,18 +176,23 @@ int main(int argc, char** argv) {
         proc::g_panel_env = beat;
       }
     }
-    else if (!strcmp(argv[i], "--glass-lead") && i + 1 < argc) iokit::g_glass_lead_us = atoi(argv[++i]);
-    else if (!strcmp(argv[i], "--no-frame-pace")) iokit::g_frame_pace = false;
     else if (!strcmp(argv[i], "--gpu-record") && i + 1 < argc) gpu_record = argv[++i];
     else if (!strcmp(argv[i], "--gpu") && i + 1 < argc) gpu_host = argv[++i];
     else if (!strcmp(argv[i], "--gpu-only") && i + 1 < argc) gpu::allow_only(argv[++i]);
     else if (!strcmp(argv[i], "--gpu-not") && i + 1 < argc) gpu::keep_from(argv[++i]);
     else if (!strcmp(argv[i], "--scratch") && i + 1 < argc) scratch = argv[++i];
+    else if (!strcmp(argv[i], "--sileo")) sileo_enabled = true;
+    else if (!strcmp(argv[i], "--tweaks")) proc::g_tweaks_enabled = true;
     else if (!strcmp(argv[i], "--no-qos-nice")) threads::g_qos_nice = false;
     else if (!strcmp(argv[i], "--only") && i + 1 < argc) snprintf(g_log_only, sizeof g_log_only, "%s", argv[++i]);
     else usage();
   }
   if (!root || i >= argc) usage();
+  proc::g_sileo_enabled = sileo_enabled;
+  proc::g_tweaks_enabled = proc::g_tweaks_enabled && sileo_enabled;
+  if (sileo_enabled) {
+    envs[0] = "PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin";
+  }
   envs[nenv] = nullptr;
   const char* program = argv[i];
   snprintf(g_exe_path, sizeof g_exe_path, "%s", program);
@@ -278,21 +282,21 @@ int main(int argc, char** argv) {
   battery::init();  // before the first fork: every guest process reads the same report
   sensors::init();  // the same for location fixes
   wifi::init();
-  if (wifi_socket) wifi::enable();
-  iokit::init();
-  if (battery_socket && hostlink::serve_battery(battery_socket)) {
-    battery::enable();
-    if (!battery::wait_for_report()) logf("ikernel: battery link: no initial reading");
-  }
-  if (wifi_socket && hostlink::serve_wifi(wifi_socket) && !wifi::wait_for_report())
-    logf("ikernel: wifi link: no initial reading");
   torch::init();  // before the first fork: shared torch state and requests
+  if (wifi_socket) wifi::enable();
+  // Start host link listeners before the rest of kernel setup so Android providers
+  // connect and send their initial reports while IOKit, IPC, GPU, and VM initialize.
+  const bool wait_battery = battery_socket && hostlink::serve_battery(battery_socket);
+  if (wait_battery) battery::enable();
+  const bool wait_wifi = wifi_socket && hostlink::serve_wifi(wifi_socket);
   if (torch_socket) hostlink::serve_torch(torch_socket);
+  iokit::init();
   // launchd is pid 1; other first programs (tests) get an ordinary pid, since pid 1
   // makes dyld point stdin/stdout/stderr at /dev/null.
   if (first_pid < 0) first_pid = strcmp(program, "/sbin/launchd") == 0 ? 1 : 100;
   ipc::init(first_pid);
   proc::init_first(first_pid);
+  proc::load_tweak_daemons();
   fileport::init();
   memobj::init();
   iosurface::init();
@@ -302,6 +306,13 @@ int main(int argc, char** argv) {
   // A boot: CoreVideo's rows at the alignment IOSurface's are, before cfprefsd starts.
   if (first_pid == 1) gpu::write_corevideo_alignment();
   vm::reserve_all();
+  if (wait_battery || wait_wifi) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    if (wait_battery && !battery::wait_for_report_until(deadline))
+      logf("ikernel: battery link: no initial reading");
+    if (wait_wifi && !wifi::wait_for_report_until(deadline))
+      logf("ikernel: wifi link: no initial reading");
+  }
   install_signal_handlers();
   install_seccomp();
   char* gargv[64];

@@ -12,10 +12,10 @@ Signed-off-by: basic049 <198170029+basic049@users.noreply.github.com>
  1 file changed, 20 insertions(+), 14 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 4a1dee5874e79044c4c6bd622d787736da1fe6f7..b1ce3f6dcc45237071bca0a06c83f0bb4ab98586 100644
+index 05ece870dc5759fb78e152e8fde8b4aa8a75a0fc..c890a603782fedbd5c280a3d255750b8cb02e553 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -579,13 +579,13 @@ struct InPlace {
+@@ -582,13 +582,13 @@ struct InPlace {
      /// Each slot of the fragment function of `Draws::in_place_textures` whose texture is such a
      /// colour's, with the colour.
      slots: Vec<(u32, u32)>,
@@ -32,7 +32,7 @@ index 4a1dee5874e79044c4c6bd622d787736da1fe6f7..b1ce3f6dcc45237071bca0a06c83f0bb
      }
  }
  
-@@ -4611,12 +4611,16 @@ impl RenderCommandEncoder {
+@@ -4743,12 +4743,16 @@ impl RenderCommandEncoder {
          {
              self.pixel_owed = true;
              self.owed |= !self.pixel_regions();
@@ -55,7 +55,7 @@ index 4a1dee5874e79044c4c6bd622d787736da1fe6f7..b1ce3f6dcc45237071bca0a06c83f0bb
              }
          }
          let reads = match self.facts.attachments {
-@@ -5580,7 +5584,8 @@ impl RenderCommandEncoder {
+@@ -5720,7 +5724,8 @@ impl RenderCommandEncoder {
      /// [`DrawKind::FetchedAttachment`] for a colour attachment the fragment function cannot read
      /// through its texture.
      fn attachment_reads(&self, draws: &Draws) -> Result<AttachmentReads, Error> {
@@ -65,7 +65,7 @@ index 4a1dee5874e79044c4c6bd622d787736da1fe6f7..b1ce3f6dcc45237071bca0a06c83f0bb
          let tables = &self.tables;
          let mut found = AttachmentReads {
              reads: false,
-@@ -5651,7 +5656,7 @@ impl RenderCommandEncoder {
+@@ -5791,7 +5796,7 @@ impl RenderCommandEncoder {
                  }
                  // What the slot reads: at the fragment's own pixel, or all its texture reaches.
                  let own = (table == FRAGMENT && draws.own_pixel.binary_search(&slot).is_ok())
@@ -74,7 +74,7 @@ index 4a1dee5874e79044c4c6bd622d787736da1fe6f7..b1ce3f6dcc45237071bca0a06c83f0bb
                  found.shadow_reads.push(ShadowRead {
                      texture: texture.clone(),
                      areas: texture.read_areas(own),
-@@ -5724,7 +5729,8 @@ impl RenderCommandEncoder {
+@@ -5864,7 +5869,8 @@ impl RenderCommandEncoder {
                  && draws.in_place_colors.binary_search(&color).is_ok()
                  && in_place_emulation
              {
@@ -84,7 +84,7 @@ index 4a1dee5874e79044c4c6bd622d787736da1fe6f7..b1ce3f6dcc45237071bca0a06c83f0bb
                  continue;
              }
              let texture = &target.texture;
-@@ -5767,7 +5773,7 @@ impl RenderCommandEncoder {
+@@ -5907,7 +5913,7 @@ impl RenderCommandEncoder {
              if !texture.looped() {
                  found.shadow_reads.push(ShadowRead {
                      texture: TextureObject::object(texture).clone(),
@@ -93,7 +93,7 @@ index 4a1dee5874e79044c4c6bd622d787736da1fe6f7..b1ce3f6dcc45237071bca0a06c83f0bb
                      own_pixel: true,
                  });
                  continue;
-@@ -7103,7 +7109,7 @@ fn fill_push(
+@@ -7318,7 +7324,7 @@ fn fill_push(
              // The pass's attachment's texture's second element, which the draw's attachment reads
              // checked (`attachment_reads`), or, where it reads the colour in place, bit 31.
              FieldValue::FetchedColor(color) => {

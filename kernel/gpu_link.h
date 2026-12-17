@@ -63,11 +63,7 @@ enum Op : uint32_t {
   // drawn into again at once, while this picture is still on the screen. in[1], where nonzero,
   // is when the compositor gave the swap (its SwapEnd, CLOCK_MONOTONIC nanoseconds) and in[2]
   // the panel's refresh period in nanoseconds: the host times its part of the frame, the swap
-  // to the window's picture of it, against the refresh (gpu/host/frame_hint.hpp). in[3], where
-  // nonzero, is the swap's id: kShown names the swap by it once its picture is on the screen.
-  // in[4], where nonzero, is the time the screen is not to show the picture before
-  // (CLOCK_MONOTONIC nanoseconds, kernel/frame_pace.h): the host sends it on with the frame
-  // (kernel/display_link.h's 'IDTM').
+  // to the window's picture of it, against the refresh (gpu/host/frame_hint.hpp).
   kPresent = 11,
 
   // Surfaces in place: the GPU works on an IOSurface's own pages (reims-vgpu's surface blocks,
@@ -88,29 +84,10 @@ enum Op : uint32_t {
   kSurfaceGone = 14,
 
   // One wait, one present and one release, in order. in[0..2] as kPresent,
-  // in[3..5] as kEventWait and in[6..7] as kEventSignal; in[8..9], where given, as
-  // kPresent's in[3..4]. out[0] is SwapResult.
+  // in[3..5] as kEventWait and in[6..7] as kEventSignal. out[0] is SwapResult.
   // An older host returns kIOReturnUnsupported before touching any event.
   kSwap = 15,
-  // The swaps the screen has shown, which a phone's framebuffer driver tells the compositor of
-  // (its frame info, kernel/iokit.cpp): returns once the app that shows the display's pictures
-  // has said so of one (kernel/display_link.h's 'IDPT'), or after in[0] milliseconds. out[0] is
-  // how many swaps follow (0 after the wait), kShownMax at most, three scalars each, oldest
-  // first: the id its present gave (kPresent's in[3]), when its picture was on the glass
-  // (CLOCK_MONOTONIC nanoseconds), and how long before that the screen's compositor took the
-  // picture (nanoseconds, 0 where it is not known). A swap is told of once, to whoever asks
-  // first; one whose picture never reached the glass, never. kIOReturnUnsupported where nothing
-  // shows the host's pictures. Of no client.
-  kShown = 16,
-
-  // The calling process's thread in[0] (a host thread id) carries iOS's frames: the
-  // compositor's render thread, or the main thread of a process spawned as an app. The host
-  // puts it under the frame's performance hint with the threads of its own that carry the frame
-  // (gpu/host/frame_hint.hpp). kIOReturnBadArgument where the thread is not the caller's. Of no
-  // client.
-  kFrameThread = 17,
 };
-inline constexpr uint32_t kShownMax = 5;
 
 enum class SwapResult : uint64_t {
   Separate,    // use the three individual requests

@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -109,6 +110,8 @@ int main() {
   expect("1080x2526@3", false);   // longer than 21:9
   expect("1080x02340@3", false);  // not written as PhoneDisplay writes it
 
+  std::error_code error;
+  std::filesystem::remove_all(dir, error);
   if (failures) {
     fprintf(stderr, "identitytest: %d failures\n", failures);
     return 1;

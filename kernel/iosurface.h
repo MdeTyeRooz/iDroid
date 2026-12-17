@@ -11,9 +11,7 @@
 // where that copy reaches the pixels.
 #pragma once
 #include <cstdint>
-#include <span>
 #include <string>
-#include <string_view>
 #include <vector>
 
 namespace idroid::iosurface {
@@ -24,6 +22,8 @@ struct Plane {
   uint8_t element_width, element_height;
   uint64_t base = 0;  // IOSurfacePlaneBase: byte offset of plane backing start (<= offset when extended pixels exist)
   bool has_base = false;
+  bool has_offset = false;
+  uint32_t ext_left = 0, ext_right = 0, ext_top = 0, ext_bottom = 0;
 };
 
 // The creation properties that decide a surface's layout (0: derive it).
@@ -63,8 +63,6 @@ void port_gone(uint32_t id);
 // Returns an IOReturn; struct_out is resized to the bytes produced.
 int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::string& struct_in,
                const Props* props, std::vector<uint64_t>& out, std::vector<uint8_t>& struct_out);
-int32_t method_view(uint32_t selector, std::span<const uint64_t> in, std::string_view struct_in,
-                    const Props* props, std::span<uint64_t> out, std::vector<uint8_t>& struct_out);
 
 // iokit_user_client_trap on IOSurfaceRoot: index and its arguments. Returns an IOReturn.
 uint64_t trap(uint32_t index, const uint64_t* p);

@@ -51,6 +51,7 @@ public final class MainActivity extends Activity {
     private volatile boolean linkDecided;  // this link's answer to whose volume is newer is in
     private volatile boolean muteReplay;  // the answer's: the level from before it is not applied
     private PanelView panel;
+    private int appliedThemeMode = ThemePrefs.SYSTEM;
     private GuestQuickActions quickActions;
     private PerformanceOverlay performance;
     private HomeReady homeReady;
@@ -271,7 +272,10 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void attachBaseContext(android.content.Context base) {
-        super.attachBaseContext(AppLanguage.wrap(base));
+        appliedThemeMode = ThemePrefs.mode(base);
+        // Theme first sets uiMode, then the language wrapper copies that configuration and
+        // applies the selected locale, so both choices survive on the same Context.
+        super.attachBaseContext(AppLanguage.wrap(ThemePrefs.wrap(base)));
     }
 
     @Override
@@ -280,7 +284,7 @@ public final class MainActivity extends Activity {
         visible = self;
         if (!Device.current(this).ios()) WifiLink.stop();
         if (Setup.needed(this)) {  // a device not set up yet: the guide first
-            android.util.Log.i("iDroidRinger", "first launch: setup needed, opening SetupActivity then finish()");
+            WifiLink.stop();
             startActivity(new android.content.Intent(this, SetupActivity.class));
             finish();
             return;
@@ -289,15 +293,9 @@ public final class MainActivity extends Activity {
         powerManager = getSystemService(android.os.PowerManager.class);
         BatteryLink.start(this);  // the phone's battery, for the iOS running here
         TorchLink.start(this);    // the phone's camera LED, for the iOS running here
-        if (Device.current(this).ios()) WifiLink.start(this);
         // Power Off in iOS: the system is off, and so is this window (the next start boots it).
         // Restart: it boots again, and the activity is made again for the new system's links.
         end = restart -> {
-            // The guest system ended (clean shut down or restart): this is the definitive
-            // place to close its audio link. It runs for both, unlike the boot watcher,
-            // whose generation check skips a clean end. A restart's next onStart obtains a
-            // fresh link bound to the new boot's socket path.
-            AudioLink.stopLive();
             if (!restart) {
                 runOnUiThread(this::finishAndRemoveTask);
                 return;
@@ -376,6 +374,7 @@ public final class MainActivity extends Activity {
             bootHelp = new BootHelp(this);
         }
         if (savedInstanceState == null) handleQuickActions(getIntent());
+        else pendingQuickActions = savedInstanceState.getBoolean("pending_quick_actions", false);
         UpdateCheck.onLaunch(this);  // a newer release on GitHub: offered in a dialog
     }
 
@@ -398,6 +397,7 @@ public final class MainActivity extends Activity {
     }
 
     private boolean pendingQuickActions;
+    private boolean recreatePendingQuickActions;
 
     private void cancelBackHintToast() {
         if (backHintToast != null) {
@@ -989,7 +989,12 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        if (!isFinishing() && AppLanguage.needsRefresh(this)) {
+        if (!isFinishing() && (AppLanguage.needsRefresh(this)
+                || appliedThemeMode != ThemePrefs.mode(this))) {
+            if (pendingQuickActions) {
+                recreatePendingQuickActions = true;
+                pendingQuickActions = false;
+            }
             recreate();
             return;
         }
@@ -1012,12 +1017,18 @@ public final class MainActivity extends Activity {
     }
 
     @Override
+    protected void onSaveInstanceState(android.os.Bundle out) {
+        super.onSaveInstanceState(out);
+        out.putBoolean("pending_quick_actions", pendingQuickActions || recreatePendingQuickActions);
+    }
+
+    @Override
     protected void onPause() {
         resumed = false;
         returnKey.cancel();
+        volumeKeys.cancel();
         cancelBackHintToast();
         lastBackGestureMs = 0;
-        volumeKeys.cancel();
         if (bootHelp != null) bootHelp.hide();
         if (performance != null) performance.stop();
         View decor = getWindow().peekDecorView();
@@ -1088,13 +1099,26 @@ public final class MainActivity extends Activity {
         // PanelLink's connect handshake never sends its default (ring=true) ahead
         // of the actual Android ringer mode (#1103).
         startLink.ringer(audio.getRingerMode() == android.media.AudioManager.RINGER_MODE_NORMAL);
+        final AudioLink startSound = new AudioLink();
+        sound = startSound;
         syncMacDisplay();
         new Thread(() -> {  // (it looks for a running system at its panel socket first)
             boolean first = Setup.firstBoot(app);  // before the boot: it makes what tells
             BootStats previous = Kernel.stats;
-            Kernel.State state = Kernel.boot(app);
+            // The service follows the guest, not the Activity connection. Keep the
+            // decision with boot so an old failure cannot stop a newer guest.
+            synchronized (Kernel.class) {
+                Kernel.State state = Kernel.boot(app);
+                if (state != Kernel.State.RUNNING) {
+                    BackgroundService.stop();
+                    boolean gpu = state == Kernel.State.FAILED && Kernel.gpuRequired();
+                    runOnUiThread(() -> showBootFailure(startLink, state, gpu));
+                    return;
+                }
+                BackgroundService.start(app);
+            }
             // A reconnect skips GuestFiles.install. Never create input for a running guest.
-            if (state == Kernel.State.RUNNING && MicLink.available(app)) {
+            if (MicLink.available(app)) {
                 runOnUiThread(() -> {
                     if (link != startLink) return;  // onStop retired this connection
                     mic = new MicLink(this);
@@ -1104,17 +1128,8 @@ public final class MainActivity extends Activity {
             BootStats current = Kernel.stats;
             panel.observe(startLink, current, previous != current);
             if (orientationLock != null) orientationLock.onBootObserved(current, previous != current);
-            if (state != Kernel.State.FAILED) {
-                startLink.start(PanelLink.socketPath(app));
-                // Acquire the speaker reader only for a confirmed boot and bind it to that
-                // boot's generation. Acquiring it before Kernel.boot() left a reader captured
-                // for the old guest: if that guest exited during boot, watchEnd retired it and
-                // start() then found running == false, silently leaving the new guest muted.
-                final java.io.File soundPath = AudioLink.socketPath(app);
-                final AudioLink startSound = AudioLink.obtain(app, soundPath, Kernel.generation());
-                sound = startSound;
-                startSound.start(app, soundPath);
-            }
+            startLink.start(PanelLink.socketPath(app));
+            startSound.start(app, AudioLink.socketPath(app));
             if (homeReady != null) {
                 // A new boot has now removed the previous marker. onStop retires the link
                 // before stopping these watches; check it under the same lock as stop().
@@ -1122,34 +1137,13 @@ public final class MainActivity extends Activity {
                     if (!startLink.stopped()) homeReady.start();
                 }
             }
-            if (state == Kernel.State.FAILED) {
-                panel.setStatus(Device.current(app).words(app.getString(R.string.status_failed)).toString(),
-                        Kernel.gpuRequired() ? Device.current(app).words(app.getString(R.string.gpu_required)).toString()
-                                : app.getString(R.string.status_failed_detail));
-                // The guide's GPU step says what the device lacks, and is where CPU rendering
-                // can be chosen: a system installed by a version that drew on the CPU unasked.
-                if (Kernel.gpuRequired()) runOnUiThread(() -> {
-                    if (isFinishing() || isDestroyed()) return;
-                    leaveLockTaskForNavigation();
-                    startActivity(new android.content.Intent(app, SetupActivity.class).putExtra(SetupActivity.GPU_STEP, true)
-                            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
-                                    | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK));
-                    finish();
-                });
-            } else if (first) {
-                panel.clearFailure();  // a first boot on its way is not the failure the last one left
+            panel.clearFailure(first || Kernel.started());
+            if (first)
                 panel.setStatus(app.getString(R.string.status_first_boot), app.getString(R.string.status_first_boot_detail));
-            }
-            else if (Kernel.started())
-                panel.clearFailure();  // a new system: the failure the last boot ended with is not its own
-            if (state == Kernel.State.RUNNING) BackgroundService.start(app);  // iOS keeps running while the app is elsewhere
-            else BackgroundService.stop();
-            if (state == Kernel.State.RUNNING && Kernel.started()) watchBoot(app);
+            if (Kernel.started()) watchBoot(app);
         }, "boot").start();
         if (!isInPictureInPictureMode()) openCameraLink();
-        // Follow the live reader, not this boot thread's local instance: changing the effects
-        // switch replaces the reader, and haptics must keep reading the new one's latency.
-        haptics = HapticLink.open(this, AudioLink::liveLatencyMs);
+        haptics = HapticLink.open(this, startSound::outputLatencyMs);
         volume = new VolumeLink(new java.io.File(Kernel.home(this), "volume.sock").getPath(),
                 this::onGuestVolume, mac ? this::syncMacVolume : this::decideReturn);
         linkDecided = false;  // the answer comes with this connection, before one of its records
@@ -1158,9 +1152,9 @@ public final class MainActivity extends Activity {
         // the new level instead of copying the speaker level to a headset.
         if (mac || watch) audio.registerAudioDeviceCallback(deviceCallback, volumeHandler);
         volumeHandler.postDelayed(volumePoll, 1000);
-        // Android's ring/silent switch is observed by BackgroundService for the whole guest
-        // session (application context), so it keeps following the guest even when this
-        // Activity is destroyed with the guest still playing. No receiver is registered here.
+        android.content.IntentFilter ringer = new android.content.IntentFilter(android.media.AudioManager.RINGER_MODE_CHANGED_ACTION);
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(ringerMode, ringer, android.content.Context.RECEIVER_NOT_EXPORTED);
+        else registerReceiver(ringerMode, ringer);
         android.content.IntentFilter powerSave = new android.content.IntentFilter(android.os.PowerManager.ACTION_POWER_SAVE_MODE_CHANGED);
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(powerSaveMode, powerSave, android.content.Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(powerSaveMode, powerSave);
@@ -1170,6 +1164,38 @@ public final class MainActivity extends Activity {
         // What iOS puts in On My iPhone > Send to Android, in Download/iOS.
         if (Device.current(this).ios()) SendToAndroid.start(this);
     }
+
+    private void showBootFailure(PanelLink startLink, Kernel.State state, boolean gpu) {
+        if (link != startLink || isFinishing() || isDestroyed()) return;
+        Device device = Device.current(this);
+        String detail;
+        if (state == Kernel.State.NO_FIRMWARE)
+            detail = getString(R.string.first_boot_no_firmware);
+        else if (gpu)
+            detail = device.words(getString(R.string.gpu_required)).toString();
+        else
+            detail = getString(R.string.settings_title) + " → " + getString(R.string.settings_logs);
+        panel.showFailure(device.words(getString(R.string.status_failed)).toString(), detail);
+        if (gpu) {
+            // The guide explains what's missing and lets the user choose CPU rendering.
+            leaveLockTaskForNavigation();
+            startActivity(new android.content.Intent(this, SetupActivity.class).putExtra(SetupActivity.GPU_STEP, true)
+                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+                            | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK));
+            finish();
+        }
+    }
+
+    /**
+     * The phone's ringer mode, as iOS's ring/silent switch: silent or vibrate is the switch at
+     * silent. A phone with no switch would otherwise be taken for one at silent.
+     */
+    private final android.content.BroadcastReceiver ringerMode = new android.content.BroadcastReceiver() {
+        @Override
+        public void onReceive(android.content.Context context, android.content.Intent intent) {
+            link.ringer(audio.getRingerMode() == android.media.AudioManager.RINGER_MODE_NORMAL);
+        }
+    };
 
     private final android.content.BroadcastReceiver powerSaveMode = new android.content.BroadcastReceiver() {
         @Override
@@ -1196,35 +1222,14 @@ public final class MainActivity extends Activity {
         // but do not hold this activity and its panel for the full five minutes.
         final java.lang.ref.WeakReference<MainActivity> owner = self;
         bootWatch = new Thread(() -> {
-            long[] gpuLogOffset = {0};  // gpu-host.log checked up to here: a poll with no new bytes reads nothing
             for (int i = 0; i < 150; i++) {
                 android.os.SystemClock.sleep(2000);
                 if (boot != Kernel.generation()) return;
-                boolean ended = Kernel.ended();
-                // The GPU's device was lost: every command buffer fails from then on, the screen
-                // keeps its last frame and the guest itself never ends, so nothing else says so.
-                // Only a fresh boot brings a device back (a lost one cannot be adopted again).
-                // A boot without the GPU host ran none of its work, and its log is the last one's.
-                BootStats stats = Kernel.stats;
-                if (!ended && stats != null && stats.gpu && Gpu.lostDevice(Kernel.home(app), gpuLogOffset)) {
-                    AudioLink.stopLive(boot);
-                    Kernel.report(boot, () -> {
-                        MainActivity a = owner.get();
-                        if (a != null) a.panel.showFailure(
-                                Device.current(app).words(app.getString(R.string.status_failed)).toString(),
-                                "GPU: device lost");
-                    });
-                    Kernel.end(boot);  // unless a later boot took over
-                    return;
-                }
-                if (!ended) continue;
-                // A crashed guest (no onEnd callback): close its audio link here. A clean
-                // shut down, restart and device switch go through Kernel.onEnd / switchTo
-                // instead, which run even when this boot's generation has already moved on.
-                // Retire by this boot's identity so a reader captured for the boot that
-                // replaces this one is never stopped by this watcher.
-                AudioLink.stopLive(boot);
-                Kernel.report(boot, BackgroundService::stop);  // this boot's system is gone
+                if (!Kernel.ended()) continue;
+                Kernel.report(boot, () -> {  // this boot's system is gone
+                    BackgroundService.stop();
+                    WifiLink.stop();
+                });
                 if (owner.get() == null) return;
                 String why = Kernel.why(app);
                 Kernel.report(boot, () -> {  // the boot or the activity may have changed during the read
@@ -1391,14 +1396,10 @@ public final class MainActivity extends Activity {
         volumeAtHide = audio.getStreamVolume(android.media.AudioManager.STREAM_MUSIC);
         panel.sampleFrames();
         if (mac || watch) audio.unregisterAudioDeviceCallback(deviceCallback);
-        // Android's ring/silent switch is observed by BackgroundService for the guest
-        // session, not by this Activity, so swiping the panel away leaves it working.
+        unregisterReceiver(ringerMode);
         unregisterReceiver(powerSaveMode);
         if (volume != null) volume.stop();
-        // The guest keeps running in the background (BackgroundService), so its audio
-        // link must stay up too: cutting it here made the guest play into a closed pipe
-        // and left the phone silent after switching to another Android app. The link is
-        // process-wide (AudioLink.obtain) and is stopped when the guest system ends.
+        if (sound != null) sound.stop();
         link.stop();
         if (homeReady != null) homeReady.stop();
         if (macExternal != null) macExternal.stop();

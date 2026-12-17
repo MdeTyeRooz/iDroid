@@ -29,11 +29,24 @@ void socket_ready(int fd);
 void fd_duplicated(int from, int to);
 void fd_gone(int fd);
 void socket_connecting(int fd);
+// Reserve a dup2/dup3 destination across watch teardown and host replacement.
+class FdReplacement {
+ public:
+  explicit FdReplacement(int fd);
+  ~FdReplacement();
+  FdReplacement(const FdReplacement&) = delete;
+  FdReplacement& operator=(const FdReplacement&) = delete;
+ private:
+  int fd_;
+};
 // Before close or replacement: leave fd intact if moving an internal watch fails.
 int fd_closed(int fd);
 // The host file behind fd was replaced (dup3) while its knotes stay: registers the new one.
 void fd_replaced(int fd);
 trap::Sys workloop_ctl(const uint64_t* a);  // kqueue_workloop_ctl
+// Synchronizes private edge-watch descriptor tracking across host fork().
+void before_fork();
+void after_fork(bool child);
 // In a new process: no knotes, kqueues or helper threads.
 void reset_after_fork();
 trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a);  // which: 363/369/374

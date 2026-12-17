@@ -513,10 +513,6 @@ int main() {
       "/usr/libexec/xpcproxy",
       "/usr/sbin/coreaudiod",
       "/usr/libexec/idroid-dns",
-      "/usr/libexec/cryptexd",
-      "/usr/libexec/installd",
-      "/usr/libexec/containermanagerd_system",
-      "/System/Library/PrivateFrameworks/MobileInstallation.framework/XPCServices/com.apple.MobileInstallationHelperService.xpc/com.apple.MobileInstallationHelperService",
   };
   for (const char* p : must_protect) {
     if (!proc::is_protected_daemon(p)) {

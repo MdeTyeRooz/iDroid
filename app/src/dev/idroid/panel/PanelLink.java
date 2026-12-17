@@ -75,12 +75,8 @@ final class PanelLink {
     private File path;
     private volatile HostSocket socket;
     private boolean firstTouch;
-    // The phone has one ring/silent switch. Keep its position process-wide, not per link:
-    // Android can change it while the panel is being connected or is swiped away, with no
-    // live link to receive it. Recording it here means the next connect handshake cannot
-    // replay a stale default over the guest's current position.
-    private static volatile boolean ringer = true;  // at ring, until the phone says otherwise
-    private static volatile boolean ringerSet;
+    private volatile boolean ringer = true;  // the ring/silent switch: at ring (ringer())
+    private volatile boolean ringerSet;      // true once ringer() has recorded the phone's mode
     private Thread reader, writer;
 
     PanelLink(Listener listener, android.content.Context context) {
@@ -114,12 +110,6 @@ final class PanelLink {
     /** True once the activity has retired this link, not on a temporary disconnect. */
     boolean stopped() {
         return !running;
-    }
-
-    /** Whether this link currently has a socket to the guest. False in the background, where
-     *  onStop closed it and left an unstarted link: input sent then would just be dropped. */
-    boolean connected() {
-        return running && socket != null;
     }
 
     void stop() {
@@ -167,7 +157,11 @@ final class PanelLink {
             }
         }
         if (refresh) sensors.refreshOrientation();
-        sendInput(true, nanos, packet(trackpad ? TRACKPAD : TOUCH).putInt(finger).putInt(phase).putFloat(x).putFloat(y));
+        synchronized (queueLock) {
+            if (!running || socket == null) return;
+            outbox.enqueueTouch(nanos, trackpad ? TRACKPAD : TOUCH, finger, phase, x, y);
+            queueLock.notify();
+        }
     }
 
     /** An Apple Pencil stylus pose and sample (hostlink.h), taken at `nanos` of the monotonic clock. */
@@ -237,63 +231,16 @@ final class PanelLink {
         keyPair(PAGE_KEYBOARD, USAGE_RETURN, true, USAGE_RETURN, false);
     }
 
-    /**
-     * Records the phone's ring/silent position for the whole process, even with no panel
-     * link connected. Every new server is told the remembered value in its connect
-     * handshake, so a change made during setup or while swiped away cannot be replayed as
-     * the stale default when the link comes back.
-     */
-    static void rememberRinger(boolean ring) {
+    /** The ring/silent switch's position: at ring, or at silent. Each new server is told it. */
+    void ringer(boolean ring) {
+        if (ringerSet && ringer == ring) return;
         ringer = ring;
         ringerSet = true;
-    }
-
-    /** Records the position and sends it on this live link (a no-op without a socket). */
-    void ringer(boolean ring) {
-        boolean changed = !ringerSet || ringer != ring;
-        rememberRinger(ring);
-        if (changed && connected()) sendRinger();
-    }
-
-    /**
-     * Android's ring/silent change, delivered for the whole guest session. The position is
-     * remembered even while the panel is down; a short control-only connection carries it
-     * to a guest still running in the background, without opening a display stream.
-     */
-    static void ringerChanged(android.content.Context app, boolean ring) {
-        rememberRinger(ring);
-        android.util.Log.i("iDroidRinger", "ringerChanged ring=" + ring + " cached for handshake");
-        sendRingerToGuest(app, ring);
+        sendRinger();
     }
 
     private void sendRinger() {  // the telephony page's Ringer key, down at ring
         send(packet(KEY).putInt(0x0B).putInt(0x2E).putInt(ringer ? 1 : 0).putInt(0));
-    }
-
-    /**
-     * Carries the phone's ring/silent switch to a guest that keeps running in the background,
-     * where onStop has closed this panel link and left an unstarted one. A short-lived,
-     * control-only connection to the same panel socket sends the telephony ringer key and asks
-     * for no display frames. The guest holds the switch as global state (g_ringer_on) and
-     * ignores a repeat of the current position (#1103), so the change sticks after this
-     * connection closes. No display stream is kept active by it.
-     */
-    static void sendRingerToGuest(android.content.Context c, boolean ring) {
-        File path = socketPath(c);
-        if (!path.exists()) return;  // no guest listening (off, or switching devices)
-        new Thread(() -> {
-            try (HostSocket s = HostSocket.connect(path)) {
-                OutputStream out = s.getOutputStream();
-                out.write(packet(NO_PICTURES).putInt(1).putInt(0).putInt(0).putInt(0).array());
-                out.write(packet(KEY).putInt(0x0B).putInt(0x2E).putInt(ring ? 1 : 0).putInt(0).array());
-                out.flush();
-                android.util.Log.i("iDroidRinger", "control frame delivered to guest: ring=" + ring
-                        + " (NO_PICTURES + Ringer key, no display stream)");
-            } catch (IOException ignored) {
-                android.util.Log.w("iDroidRinger", "control connect failed: " + ignored);
-                // The guest went away between the check and the connect; the next change retries.
-            }
-        }, "ringer-control").start();
     }
 
     /** A wheel's turn (a watch's Digital Crown), in a scroll event's units. */
@@ -359,9 +306,11 @@ final class PanelLink {
     private void readLoop() {
         ByteBuffer cursorPixels = null;
         byte[] header = new byte[16];
+        int attempt = 0;
         while (running) {
             boolean notified = false;
             try (HostSocket s = HostSocket.connect(path)) {
+                attempt = 0;
                 synchronized (this) {  // a new server has no time for the touches yet
                     if (!running) break;
                     synchronized (queueLock) {
@@ -437,7 +386,7 @@ final class PanelLink {
                 if (notified) listener.onConnection(this, false);
             }
             try {
-                Thread.sleep(500);
+                Thread.sleep(BootWait.retryDelayMs(attempt++, 500));
             } catch (InterruptedException e) {
                 return;
             }

@@ -137,4 +137,43 @@ what the screen shows is always the acceptance test.
    the table above (they are expected until those pipelines are implemented),
    and what the screen actually shows.
 
+## Upstream v0.10 integration (`e8f8d3c`) & Mali-G68 MC4 preserved optimizations
+
+This branch integrates upstream `tiann/iDroid` `v0.10` (`e8f8d3c`, with exact `ios`
+parts pinned to upstream run `50014565354` / `80d3073e0`) while preserving every
+Mali-G68 MC4 / MT6877 (`SM-A346E`) optimization:
+
+1. **`metal2vulkan` (72 patches = 70 `v0.10` + 2 Mali-G68 patches):**
+   - Keeps `v0.10`'s deferred passes, shadow reuse, `SYNC_FD` waits, dynamic glass
+     bounds, vertex-beside-fragment barriers, and `BGR10_XR` shader blend.
+   - Preserves #71 `Runtime-cache-heap_image_requirements-per-TextureDes.patch`
+     (`Core::heap_req_cache`).
+   - Preserves #72 `Runtime-optimize-ARM-Mali-G68-barriers-AFBC-and-shar.patch`:
+     skips redundant `BY_REGION` barriers for `in_place_unflagged` passes on
+     `ARM_PROPRIETARY` (Mali DDK enforces TBDR raster order), and gates `v0.10`'s
+     `avoid_optimal_color_afbc` + `keep_declared_shared_heap_coherence` (`#2258`,
+     which targets full-floor Immortalis-G925 `0x0c401000`) on `!floor::small()`
+     so small-floor Mali-G68 MC4 keeps AFBC bandwidth compression and avoids
+     multi-GB Shared heap flushes.
+2. **`gpu/host`:**
+   - API 35 `reportActualWorkDuration2` (CPU+GPU DVFS boost for MediaTek GED/Mali)
+     and API 36 `createSessionUsingConfig` graphics-pipeline session (5-thread cap)
+     on top of `v0.10`'s `FrameHint` (without the regressive `#19` second
+     guest-session churn).
+   - `AsyncBlockReclaim` (`gpu/host/block_reclaim.hpp` + `gpu-reclaim` worker)
+     wired into `v0.10`'s `gpu-host.cpp` (maintaining `surfaces_by_offset_`) with
+     `kPresentDrawnMs = 250` ms.
+   - `gpu_perf.hpp` ignores transient `ESRCH` during background thread scans.
+3. **`app/`:**
+   - Small-floor adapterless Mali-G68 `Probe.YES` (`backboardd` on GPU,
+     `RB_DISABLE_GPU=1`) → `Probe.APPS` → shim `Probe.APPS` ladder with
+     `clearLegacyFullMarkers` and `PosterCache.refresh` for small-floor GPU.
+   - Explicit `120 Hz` option (`Gpu.RefreshMode.HZ120`) alongside `Auto` (capped
+     at 60 Hz on small-floor GPUs), `60 Hz`, and `30 Hz`, with One UI
+     `refresh_rate_mode` detection (`effectivePeak`).
+   - Lock Android system gestures (Home / Quick Panel) with double-Back exit.
+4. **Clean `v0.10` `kernel/proc.cpp` & `app/jni/display.c`:**
+   - Eliminates the `#19` regression caused by shielding Poster/Wallpaper appexes
+     from early jetsam (which triggered Android LMK `host signal 9` kills).
+
 Never judged from a log alone: what the screen does is the acceptance test.

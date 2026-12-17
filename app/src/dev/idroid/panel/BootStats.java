@@ -48,10 +48,26 @@ final class BootStats {
 
     // Value-less ikernel flags from kernel/main.cpp; every other option takes one value.
     static int optionWidth(String arg) {
-        return ("--no-qos-nice".equals(arg)
-                || "--pacga-trap".equals(arg)
-                || "--avc-decoder".equals(arg)
-                || "--hevc-decoder".equals(arg)) ? 1 : 2;
+        return "--no-qos-nice".equals(arg) || "--sileo".equals(arg)
+                || "--tweaks".equals(arg) || "--avc-decoder".equals(arg)
+                || "--hevc-decoder".equals(arg) || "--pacga-trap".equals(arg) ? 1 : 2;
+    }
+
+    /** Keep developer arguments intact while excluding iPhone-only flags on other guests. */
+    static java.util.List<String> withoutPhonePackageFlags(java.util.List<String> args) {
+        java.util.List<String> result = new java.util.ArrayList<>();
+        for (int i = 0; i < args.size(); ) {
+            String option = args.get(i++);
+            if (!option.startsWith("-")) {
+                result.add(option);
+                result.addAll(args.subList(i, args.size()));
+                break;
+            }
+            if ("--sileo".equals(option) || "--tweaks".equals(option)) continue;
+            result.add(option);
+            if (optionWidth(option) == 2 && i < args.size()) result.add(args.get(i++));
+        }
+        return result;
     }
 
     // ikernel takes option/value pairs up to the guest executable (kernel/main.cpp),

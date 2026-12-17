@@ -147,8 +147,21 @@ final class Gpu {
     /**
      * Starts the host and returns ikernel's options for a boot that draws with it; none
      * where there is no host to start. See attempts() for driver and compositor selection.
+     * `lighter`: the iPhone's picture where the CPU draws it (Probe.cpuRendering), the one a
+     * host for the wallpapers alone is told of.
      */
-    static List<String> start(Context c, File home, PhoneDisplay display, boolean enableCamera) {
+    static List<String> start(Context c, File home, PhoneDisplay display, PhoneDisplay lighter, boolean enableCamera) {
+        return start(c, home, display, lighter, enableCamera, null);
+    }
+
+    /**
+     * Same as {@link #start(Context, File, PhoneDisplay, PhoneDisplay, boolean)}, running {@code beforeOptions}
+     * (if non-null) before selecting the panel mode when it comes from the guest identity file
+     * (iPad), and otherwise after gpu-host is listening and before inspecting root state
+     * (wallpaper cache and camera provider) so guest preparation can overlap Vulkan startup.
+     */
+    static List<String> start(Context c, File home, PhoneDisplay display, PhoneDisplay lighter,
+            boolean enableCamera, Runnable beforeOptions) {
         if (!supportsHost()) return Collections.emptyList();
         String libs = c.getApplicationInfo().nativeLibraryDir;
         File host = new File(libs, HOST);
@@ -171,6 +184,11 @@ final class Gpu {
             // Inspect the previous boot's log before clearing it (preferTurnip).
             List<Attempt> order = attempts(c, home, device);
             log.delete();
+            boolean prepDone = false;
+            if (beforeOptions != null && needsIdentityPanel(device, display)) {
+                beforeOptions.run();
+                prepDone = true;
+            }
             boolean timedOut = false;
             for (Attempt a : order) {
                 // The frames go to this app's window through the relay the package carries for a
@@ -180,14 +198,15 @@ final class Gpu {
                 // the driver's, so that they can change them. Production boots omit -v.
                 List<String> cmd = a.command(c, host);
                 cmd.addAll(hostFlags(home));
+                PhoneDisplay drawn = a.probe.cpuRendering() ? lighter : display;
                 // The pictures are the guest's panel (--mode): the app lays the panel out by
                 // them, and the identity says what the guest was told to draw. A watch's stay the
                 // iPhone's, as its case is sized from the watch's own (PanelView, WatchCase).
                 if (device == Device.MAC) {
                     int[] geom = Device.macPanelGeometry(c);
                     Collections.addAll(cmd, "--mode", geom[0] + "x" + geom[1]);
-                } else if (display != null) {
-                    Collections.addAll(cmd, "--mode", display.mode());
+                } else if (drawn != null) {
+                    Collections.addAll(cmd, "--mode", drawn.mode());
                 } else if (device != Device.WATCH) {
                     int[] panel = panel(home);
                     if (panel != null)
@@ -201,6 +220,10 @@ final class Gpu {
                 if (listens(p, log, from, SOCKET)) {
                     Log.i(TAG, "the GPU's host is up (" + a.name() + ", " + a.probe + ")");
                     remember(c, home, a, !timedOut);
+                    if (beforeOptions != null && !prepDone) {
+                        beforeOptions.run();
+                        prepDone = true;
+                    }
                     if (device == Device.PHONE || device == Device.PAD) {
                         try {
                             File root = new File(home, "root");
@@ -214,7 +237,7 @@ final class Gpu {
                     }
                     if (a.probe == Probe.SERVICES)
                         return serviceOptions(home, true, device == Device.PHONE && enableCamera);
-                    List<String> o = options(c, home, a.small, enableCamera, a.full);
+                    List<String> o = options(c, home, a.small, enableCamera);
                     if (a.probe == Probe.APPS) Collections.addAll(o, "--gpu-not", "backboardd");
                     return o;
                 }
@@ -229,6 +252,10 @@ final class Gpu {
             Log.w(TAG, "no GPU's host: drawing on the CPU", e);
         }
         return Collections.emptyList();
+    }
+
+    static boolean needsIdentityPanel(Device device, PhoneDisplay display) {
+        return device != Device.MAC && device != Device.WATCH && display == null;
     }
 
     private static boolean hasCameraProvider(File home) {
@@ -307,26 +334,12 @@ final class Gpu {
         final Driver driver;
         final boolean small, adapt;
         final Probe probe;
-        /**
-         * Everything the guest draws on the GPU: the compositor (no {@code --gpu-not
-         * backboardd}) and SwiftUI's RenderBox (no {@code RB_DISABLE_GPU}). False keeps
-         * RenderBox on the CPU: its shaders read the attachment they draw into
-         * (framebuffer fetch), which the runtime answers through a copy of the image
-         * where the device has no {@code VK_EXT_attachment_feedback_loop_layout}
-         * (gpu/host: scripts/boot-gpu.sh says why each switch is what it is).
-         */
-        final boolean full;
 
         Attempt(Driver driver, boolean small, boolean adapt, Probe probe) {
-            this(driver, small, adapt, probe, false);
-        }
-
-        Attempt(Driver driver, boolean small, boolean adapt, Probe probe, boolean full) {
             this.driver = driver;
             this.small = small;
             this.adapt = adapt;
             this.probe = probe;
-            this.full = full;
         }
 
         List<String> command(Context c, File host) {
@@ -338,8 +351,7 @@ final class Gpu {
         }
 
         String name() {
-            return driver.label + (full ? ", everything on GPU" : "")
-                    + (adapt ? " through the 1.3 adapter" : "");
+            return driver.label + (adapt ? " through the 1.3 adapter" : "");
         }
 
         String mode() {
@@ -350,10 +362,16 @@ final class Gpu {
     private static List<Attempt> attempts(Context c, File home, Device device) {
         boolean shim = new File(c.getApplicationInfo().nativeLibraryDir, SHIM).isFile();
         boolean appsOnly = device != Device.MAC && new File(home, "gpu-apps-only").exists();
-        List<Attempt> order = attempts(device, drivers(c, home), shim, appsOnly,
-                cpuAllowed(c, home));
+        List<Attempt> order = attempts(device, drivers(c, home), shim, appsOnly, cpuAllowed(c, home));
         if (home != null)
             promoteRemembered(order, Kernel.lines(new File(home, DRIVER)), stamp(c));
+        return order;
+    }
+
+    /** Without the attempts that leave iOS drawn on the CPU (a host for the wallpapers alone), unless allowed. */
+    static List<Attempt> attempts(Device device, List<Driver> drivers, boolean shim, boolean appsOnly, boolean cpu) {
+        List<Attempt> order = attempts(device, drivers, shim, appsOnly);
+        if (!cpu) order.removeIf(a -> a.probe.cpuRendering());
         return order;
     }
 
@@ -386,30 +404,17 @@ final class Gpu {
         new File(home, FULL_FAILED).delete();
     }
 
-    /** Without the attempts that leave iOS drawn on the CPU (a host for the wallpapers alone), unless allowed. */
-    static List<Attempt> attempts(Device device, List<Driver> drivers, boolean shim,
-            boolean appsOnly, boolean cpu) {
-        List<Attempt> order = attempts(device, drivers, shim, appsOnly);
-        if (!cpu) order.removeIf(a -> a.probe.cpuRendering());
-        return order;
-    }
-
-    static List<Attempt> attempts(Device device, List<Driver> drivers, boolean shim,
-            boolean appsOnly) {
+    static List<Attempt> attempts(Device device, List<Driver> drivers, boolean shim, boolean appsOnly) {
         List<Attempt> order = new ArrayList<>();
         for (Driver driver : drivers) {
             Probe mode = driver == Driver.PANVK ? Probe.EXPERIMENTAL : Probe.YES;
             order.add(new Attempt(driver, false, false, appsOnly ? Probe.APPS : mode));
         }
-        // The small floor once could not promise the iOS compositor's blends, so a phone
-        // kept the compositor on the CPU (Probe.APPS). The blends now have shader fallbacks
-        // at the small floor, so a phone runs the compositor on the GPU with RenderBox kept
-        // on the CPU (`RB_DISABLE_GPU=1`) unless the user explicitly created `gpu-apps-only`.
-        // Keeping RenderBox on the CPU avoids unsupported pipeline refusals and transparent
-        // icon flatten faults on small-floor GPUs while keeping 100% of CoreAnimation
-        // compositing, blurs, backdrops, wallpapers, and Metal apps on the GPU.
-        // A phone tries the adapterless attempts before the adapter (gpu/host/vulkan_adapt.h:
-        // it is for drivers below Vulkan 1.3), both before settling for a services-only boot.
+        // Small-floor Vulkan 1.3 GPUs (e.g. Mali-G68 MC4) have shader fallbacks for iOS
+        // compositor blends, so run the compositor on the GPU (`Probe.YES`, with
+        // `RB_DISABLE_GPU=1` keeping RenderBox on CPU) unless `gpu-apps-only` is set.
+        // Try adapterless native Vulkan 1.3 before the Vulkan 1.3 adapter and before
+        // settling for a services-only phone boot.
         if (device == Device.PHONE) {
             if (!appsOnly)
                 order.add(new Attempt(Driver.SYSTEM, true, false, Probe.YES));
@@ -589,14 +594,7 @@ final class Gpu {
     private static boolean listens(Process p, File log, long from, String socket)
             throws InterruptedException {
         String ready = "gpu-host: listening on " + socket + "\n";
-        for (int i = 0; i < 150; i++) {
-            // Its line first, then whether it runs: a host that ends after the line is no.
-            boolean said = says(log, from, ready);
-            if (!p.isAlive()) return false;
-            if (said) return true;
-            Thread.sleep(100);
-        }
-        return false;
+        return BootWait.await(p, 15, () -> says(log, from, ready));
     }
 
     /**
@@ -647,17 +645,13 @@ final class Gpu {
     }
 
     /** What scripts/boot-gpu.sh gives ikernel, and why, is said there. */
-    private static List<String> options(Context c, File home, boolean small, boolean enableCamera,
-            boolean full) {
+    private static List<String> options(Context c, File home, boolean small, boolean enableCamera) {
         List<String> o = serviceOptions(home, false, enableCamera);
         if (Device.current(c) != Device.MAC) {
             Collections.addAll(o, "--system-env", "CA_DISABLE_PRECOMPILED_PIPELINES=1",
                     "--system-env", "CA_DISABLE_COMPRESSED_CG_IMAGES=1");
         }
-        // `full` (Attempt.full): RenderBox draws on the GPU too. False keeps RenderBox on the CPU
-        // while CoreAnimation compositing, blurs, backdrops, wallpapers, and Metal apps stay on GPU.
-        if (!full) Collections.addAll(o, "--system-env", "RB_DISABLE_GPU=1");
-        Collections.addAll(o,
+        Collections.addAll(o, "--system-env", "RB_DISABLE_GPU=1",
                 "--system-env", "CA_DISABLE_COMPUTE_BLUR=1",
                 "--system-env", "CA_DISABLE_BACKDROP_COMPUTE=1",
                 "--system-env", "CA_DISABLE_COMPUTE_COPY_BASE_MIP=1",
@@ -774,23 +768,34 @@ final class Gpu {
         return allowed;
     }
 
-    /** Clear compiled pipeline/shader caches when the APK, GPU binaries, or OS fingerprint changes. */
+    /** An APK reinstall can change all the timestamps without changing any GPU code. */
     private static void invalidateStaleCache(Context c, File dir, File host, File bundleDst) {
         File bundleBin = new File(bundleDst, "reims-graphics");
         if (!bundleBin.exists()) bundleBin = new File(bundleDst, "Contents/MacOS/reims-graphics");
         File apk = new File(c.getApplicationInfo().sourceDir);
-        String fp = apk.length() + ":" + apk.lastModified()
+        String fp = "v2|" + apk.getPath() + "|" + apk.length() + ":" + apk.lastModified()
                 + "|" + host.length() + ":" + host.lastModified()
                 + "|" + bundleBin.length() + ":" + bundleBin.lastModified()
                 + "|" + Build.FINGERPRINT;
         File marker = new File(dir, ".cache-version");
         List<String> prev = Kernel.lines(marker);
-        if (!prev.isEmpty() && fp.equals(prev.get(0).trim())) return;
-        File cacheDir = new File(dir, ".cache");
-        deleteTree(new File(cacheDir, "reims-vgpu-rt"));
-        deleteTree(new File(cacheDir, "mesa"));
+        if (prev.size() == 2 && fp.equals(prev.get(0))) return;
+        String key = null;
+        try {
+            key = GpuCacheKey.content(host, bundleBin, Build.FINGERPRINT);
+        } catch (IOException e) {
+            Log.w(TAG, "cannot verify GPU cache compatibility", e);
+        }
+        if (key == null || prev.size() != 2 || !key.equals(prev.get(1))) {
+            marker.delete();
+            File cacheDir = new File(dir, ".cache");
+            File rt = new File(cacheDir, "reims-vgpu-rt"), mesa = new File(cacheDir, "mesa");
+            deleteTree(rt);
+            deleteTree(mesa);
+            if (key == null || rt.exists() || mesa.exists()) return;
+        }
         try (FileOutputStream out = new FileOutputStream(marker)) {
-            out.write((fp + "\n").getBytes(StandardCharsets.UTF_8));
+            out.write((fp + "\n" + key + "\n").getBytes(StandardCharsets.UTF_8));
         } catch (IOException e) {
             Log.w(TAG, "cannot write gpu cache version marker", e);
         }
@@ -820,54 +825,6 @@ final class Gpu {
         File stamp = BundleAssets.stampFile(new File(c.getFilesDir(), "bundle-stamps"), from, to);
         return BundleAssets.install(
                 new File(c.getApplicationInfo().sourceDir), from, to, false, GuestFiles::chmod, stamp) > 0;
-    }
-
-    /** Bytes re-read before the last offset, so a marker split across two reads is still seen. */
-    private static final int LOST_DEVICE_OVERLAP = 128;
-
-    /**
-     * Whether this boot's GPU's host log says the device was lost (MainActivity.watchBoot): the
-     * guest keeps running on a lost device with its screen frozen. `offset` holds the byte up to
-     * which the log has been checked (its element 0 updated); the file is re-read from a small
-     * overlap before it, or from 0 if the log shrank (truncated or replaced). When it has not
-     * grown, nothing is read or allocated. `null` checks the whole log.
-     */
-    static boolean lostDevice(File home, long[] offset) {
-        File log = new File(home, "gpu-host.log");
-        long len = log.length();
-        long from = offset != null && offset.length > 0 ? offset[0] : 0;
-        if (len < from) from = 0;  // truncated or rotated
-        if (len == from) {
-            if (offset != null && offset.length > 0) offset[0] = from;
-            return false;
-        }
-        boolean lost = saysRange(log, Math.max(0, from - LOST_DEVICE_OVERLAP), len, "(rt-device-lost)");
-        if (offset != null && offset.length > 0) offset[0] = len;
-        return lost;
-    }
-
-    /**
-     * Whether `log`, from byte `from` to byte `to`, says `what`; reads it in 64 KiB chunks with
-     * an overlap of `what`'s length less one, so a marker straddling a chunk is still found.
-     */
-    private static boolean saysRange(File log, long from, long to, String what) {
-        try (RandomAccessFile r = new RandomAccessFile(log, "r")) {
-            long end = Math.min(to, r.length());
-            long pos = Math.max(0, from);
-            int overlap = Math.max(0, what.length() - 1);
-            while (pos < end) {
-                r.seek(pos);
-                byte[] b = new byte[(int) Math.min(65536, end - pos)];
-                r.readFully(b);
-                if (new String(b, StandardCharsets.ISO_8859_1).contains(what))
-                    return true;
-                if (pos + b.length >= end) break;
-                pos += b.length - overlap;
-            }
-            return false;
-        } catch (IOException e) {
-            return false;
-        }
     }
 
     /** Whether `log`, from byte `from` on (its first 64 KiB of that), says `what`. */
