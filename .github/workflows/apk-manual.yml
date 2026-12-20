@@ -14,16 +14,17 @@ name: APK (Mali-G68 lab)
 
 on:
   push:
-    branches: ['arena/*']
+    branches: ['arena/**']
     paths-ignore: ['**/*.md', '.github/ISSUE_TEMPLATE/**']
   workflow_dispatch:
 
 concurrency:
-  group: apk-manual-${{ github.ref }}
-  cancel-in-progress: true
+  group: apk-g68-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
+  actions: read   # downloading the ios artifact from tiann/iDroid (a public repository)
 
 env:
   RVG_COMMITTED_METALLIBS: 1
@@ -33,11 +34,14 @@ env:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+
+      - name: Patch series
+        run: scripts/test-gpu-patches.sh series
 
       - name: Toolchains
         run: |
