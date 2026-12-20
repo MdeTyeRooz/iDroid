@@ -19,6 +19,7 @@
 #include "commpage.h"
 #include "darwin.h"
 #include "fileport.h"
+#include "gpu.h"
 #include "identity.h"
 #include "kevent.h"
 #include "loader.h"
@@ -26,6 +27,7 @@
 #include "maps_reader.h"
 #include "path.h"
 #include "trap.h"
+#include "tcp_endpoints.h"
 #include "proc.h"
 #include "vm.h"
 #include "wifi.h"
@@ -232,9 +234,30 @@ bool is_hidden_fd(int32_t target, int32_t caller, int fd, int self_dir_fd = -1) 
   if (fd < 0 || fd == self_dir_fd || fd == kLogFd) return true;
   if (target == caller) {
     return is_open_receiver(fd) || fileport::is_internal_fd(fd) || proc::is_image_fd(fd) ||
+           gpu::is_host_pidfd(fd) ||
            kevent::is_internal_fd(fd) || net_is_internal_fd(fd) || wifi::is_internal_fd(fd);
   }
   return fd >= fileport::kPrivate;
+}
+
+// proc_pidinfo clients size their PROC_PIDLISTFDS buffer from pbi_nfiles.
+// Count only slots visible through that same query.
+uint32_t visible_fd_count(int32_t target, int32_t caller) {
+  if (!can_inspect(target, caller)) return 0;
+  int hp = proc::host_pid_of(target);
+  if (hp <= 0) return 0;
+  char pathbuf[64];
+  path::format_proc_pid(pathbuf, sizeof pathbuf, hp, "/fd");
+  DIR* dir = opendir(pathbuf);
+  if (!dir) return 0;
+  uint32_t count = 0;
+  int skip = target == caller ? dirfd(dir) : -1;
+  while (dirent* ent = readdir(dir)) {
+    if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
+    if (!is_hidden_fd(target, caller, atoi(ent->d_name), skip)) ++count;
+  }
+  closedir(dir);
+  return count;
 }
 
 }  // namespace
@@ -307,6 +330,10 @@ Sys proc_info(Ctx&, const uint64_t* a) {
         memcpy(b, v, 48);
         strncpy(reinterpret_cast<char*>(b + 48), exe_name(target_path), 16);
         strncpy(reinterpret_cast<char*>(b + 64), exe_name(target_path), 32);
+        if (d::g_macos_ssv) {
+          uint32_t nfiles = visible_fd_count(pid, caller);
+          memcpy(b + 96, &nfiles, 4);
+        }
         uint32_t pgid = static_cast<uint32_t>(self);
         memcpy(b + 100, &pgid, 4);
         uint64_t start = static_cast<uint64_t>(g_start);
@@ -414,9 +441,10 @@ Sys proc_info(Ctx&, const uint64_t* a) {
           taskinfo(b);
           return copy_out(buf, cap, b, sizeof b);
         }
-        case 8: case 22: case 23: {  // PROC_PIDREGIONPATHINFO[2|3]: proc_regioninfo (96) + vnode_info_path (1176)
+        case 8: case 22: case 23: case 31: {  // PROC_PIDREGIONPATHINFO[2|3]: proc_regioninfo (96) + vnode_info_path (1176)
           // bsd/sys/proc_info.h: flavors 8/22 take a starting guest address in arg; flavor 23
           // searches mapped vnodes matching the guest filesystem identifier (dev_t) in arg.
+          // Flavor 31 (PROC_PIDREGIONPATH): like 22, but fills struct proc_regionpath.
           int hp = proc::host_pid_of(pid);
           if (hp <= 0) return Sys::fail(d::ESRCH_);
           if (!can_inspect(pid, caller)) return Sys::fail(d::EPERM_);
@@ -435,20 +463,29 @@ Sys proc_info(Ctx&, const uint64_t* a) {
             if (flavor != 23 && hi <= want) return true;
             if (prot == 0) return true;
             while (*p == ' ' || *p == '\t') ++p;
-            char fpath[512] = {};
+            char name[512] = {};
             if (*p == '/') {
               size_t len = strcspn(p, "\r\n");
-              if (len >= sizeof fpath) len = sizeof fpath - 1;
-              memcpy(fpath, p, len);
-              fpath[len] = 0;
+              if (len >= sizeof name) len = sizeof name - 1;
+              memcpy(name, p, len);
+              name[len] = 0;
             }
-            if (!fpath[0] && (flavor == 22 || flavor == 23)) return true;
+            const char* fpath = loader::cache_region_path(name, lo, hi, off);
+            if (!fpath[0] && (flavor == 22 || flavor == 23 || flavor == 31)) return true;
             struct stat st{};
             bool have_stat = fpath[0] && stat(fpath, &st) == 0;
             if (flavor == 23) {
               if (!have_stat) return true;
               int32_t dev = volume_dev(fpath);
               if (dev < 0 || static_cast<uint64_t>(static_cast<uint32_t>(dev)) != want) return true;
+            }
+            if (flavor == 31) {
+              uint64_t sz = hi - lo;
+              memcpy(b + 0, &lo, 8);
+              memcpy(b + 8, &sz, 8);
+              host_to_guest_path(fpath, reinterpret_cast<char*>(b + 16), 1024);
+              found = true;
+              return false;
             }
             uint32_t uprot = static_cast<uint32_t>(prot);
             uint32_t max_prot = 7, inh = 1;
@@ -475,10 +512,12 @@ Sys proc_info(Ctx&, const uint64_t* a) {
             return false;
           };
           const uint64_t start = (flavor == 23) ? glo : (want > glo ? want : glo);
-          const uint64_t qflags = (flavor == 22 || flavor == 23) ? PROCMAP_QUERY_FILE_BACKED_VMA : 0;
+          const uint64_t qflags =
+              (flavor == 22 || flavor == 23 || flavor == 31) ? PROCMAP_QUERY_FILE_BACKED_VMA : 0;
           memobj::scan_maps_fd(fd, start, check_vma, qflags);
           close(fd);
           if (!found) return Sys::fail(d::EINVAL_);
+          if (flavor == 31) return copy_out(buf, cap, b, 16 + 1024);
           return copy_out(buf, cap, b, sizeof b);
         }
         case 9: {  // PROC_PIDVNODEPATHINFO: pvi_cdir (1176) + pvi_rdir (1176)
@@ -578,6 +617,26 @@ Sys proc_info(Ctx&, const uint64_t* a) {
           slen = sizeof proto;
           if (getsockopt(fd, SOL_SOCKET, SO_PROTOCOL, &proto, &slen) != 0) proto = 0;
           if (kind == 1 && stype == SOCK_STREAM) kind = 2;  // SOCKINFO_TCP
+          if (proto == IPPROTO_TCP) tcp_endpoints::connected(fd);
+        }
+        tcp_endpoints::Tuple tcp{};
+        if (tcp_endpoints::lookup(st, tcp)) {
+          // bsd/sys/proc_info.h: socket_info.soi_proto.pri_tcp, with
+          // network-order ports and IPv4 in the last four bytes of in4in6_addr.
+          family = tcp.family == AF_INET ? 2 : 30;
+          stype = SOCK_STREAM;
+          proto = IPPROTO_TCP;
+          kind = 2;
+          uint8_t* ip = b + 24 + 240;
+          const int32_t foreign = tcp.remote_port, local = tcp.local_port;
+          memcpy(ip, &foreign, 4);
+          memcpy(ip + 4, &local, 4);
+          ip[24] = tcp.family == AF_INET ? 1 : 2;
+          memcpy(ip + 32, &tcp.remote, 16);
+          memcpy(ip + 48, &tcp.local, 16);
+          memcpy(b + 24 + 144, &handle, 8);  // soi_pcb
+          b[24 + 168] = tcp.state == 4 ? 2 : 0;  // SOI_S_ISCONNECTED
+          ip[80] = tcp.state;                    // tcpsi_state
         }
         memcpy(b + 24 + 152, &stype, 4);   // soi_type
         memcpy(b + 24 + 156, &proto, 4);   // soi_protocol
