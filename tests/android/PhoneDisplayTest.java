@@ -3,6 +3,16 @@ package dev.idroid.panel;
 
 public final class PhoneDisplayTest {
     public static void main(String[] args) throws Exception {
+        // A 1488 x 2266 panel fitted in a 2400 x 1080 view spans x = 378..2022.
+        // With a portrait surface those edges must both fit inside its 1080 pixels.
+        float shortAxis = PhoneDisplay.surfaceScale(2400, 1080);
+        float longAxis = PhoneDisplay.surfaceScale(1080, 2400);
+        if (Math.round(378 * shortAxis) != 170 || Math.round(2022 * shortAxis) != 910
+                || Math.round(1080 * longAxis) != 2400 || Math.round(-200 * shortAxis) != -90)
+            throw new AssertionError("rotated or zoomed surface");
+        if (PhoneDisplay.surfaceScale(2400, 2400) != 1f || PhoneDisplay.surfaceScale(0, 1080) != 1f
+                || PhoneDisplay.surfaceScale(1080, 0) != 1f)
+            throw new AssertionError("settled or detached surface");
         java.nio.file.Path root = java.nio.file.Files.createTempDirectory("phone-scale");
         java.nio.file.Path cache = root.resolve("private/var/containers/Shared/SystemGroup/"
                 + "systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist");
@@ -34,6 +44,19 @@ public final class PhoneDisplayTest {
             throw new AssertionError("value --phone-display");
         if (!tall.effective(java.util.Arrays.asList("/bin/example", "--phone-display", "780x1688@2")).spec().equals(tall.spec()))
             throw new AssertionError("program argument");
+        // The kernel command must not suppress the app's own --phone-display for those.
+        if (PhoneDisplay.overrides(java.util.Arrays.asList("--only", "--phone-display", "/bin/example"))
+                || PhoneDisplay.overrides(java.util.Arrays.asList("/bin/example", "--phone-display", "780x1688@2"))
+                || PhoneDisplay.overrides(java.util.Arrays.asList("--only", "--panel")))
+            throw new AssertionError("non-option --phone-display");
+        if (!PhoneDisplay.overrides(java.util.Arrays.asList("--phone-display", "780x1688@2"))
+                || !PhoneDisplay.overrides(java.util.Arrays.asList("--keyboard", "0", "1", "2", "3", "u", "n",
+                        "--phone-display", "780x1688@2")))
+            throw new AssertionError("real --phone-display");
+        try {
+            tall.effective(java.util.Arrays.asList("--phone-display", "780x1688@2", "--phone-display"));
+            throw new AssertionError("trailing --phone-display without value");
+        } catch (IllegalArgumentException expected) { }
         if (!new PhoneDisplay(390, 3, false, 1600, 2400).standard()) throw new AssertionError("tablet fallback");
         if (!new PhoneDisplay(406, 3).spec().equals("1218x2634@3")) throw new AssertionError();
         if (!new PhoneDisplay(406, 2).spec().equals("812x1756@2")) throw new AssertionError();

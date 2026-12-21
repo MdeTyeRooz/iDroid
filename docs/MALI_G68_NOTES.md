@@ -1,41 +1,38 @@
-# Mali-G68 MC4 (Galaxy A34 / Dimensity 1080) — Pure Upstream v0.11.0+ Base
+# Mali-G68 MC4 (Galaxy A34 / Dimensity 1080) — Upstream `2a991cb` + Vetted Mali/MTK Fixes
 
 This branch (`arena/05f9409b-idroid`) is synchronized cleanly onto upstream `tiann/iDroid` `main`
-at commit `6071077` (`v0.11.0` `4dd8a9a` + 40 post-release fixes), with **zero** custom patches
-in `gpu/`, `kernel/`, `guest/`, `tools/fwprep/`, or `app/jni/`.
+at commit `2a991cb` (+111 commits past `6071077`), which natively fixes the major issues seen in
+device logs `#22` (`0.11.0-g3bd331ca` on `SM-A346E`, `MT6877`, Android 17):
 
-## Why the custom v0.10-based patches (`#21` / `19cfc12`) were dropped
+## Key upstream fixes included via `tiann/iDroid@2a991cb`
+- **`#4069` (`25d3bb4`):** Caps ADPF hint sessions at **31 threads for MediaTek PowerHAL** (log `#22`
+  had `the session takes 32 of the 63 threads`, hitting MediaTek's 31-thread limit and causing
+  stutters/spikes during animations).
+- **`#3871` (`1d369fc`):** Accounts for app main-thread CPU time in guest ADPF frame hints (improves
+  app launch animations, News, and App Library responsiveness).
+- **`#4099` (`484c674`):** Preserves the App Library backdrop's XR10 alpha across IOSurface views.
+- **`#3095` (`e261204`):** Retains one matched-rate display commit across quick retouches (smoother
+  scrolling/animations).
+- **`#3509` (`45586cf`):** Official upstream Android system gesture interference reduction and
+  Screen Pinning toggle in Quick Actions and Settings → Navigation and input.
+- **`#3909` (`b234cd9`):** Scopes remembered GPU driver stamp to `DriverMode` (clean `System` ↔
+  `PanVK` switching).
+- **`#3891` (`21c5f0a`):** Retires small in-place blocks safely after device release confirmation.
 
-Device logs from `#21` (`0.10-mali-g19cfc12`) on `SM-A346E` (Mali-G68 MC4, Dimensity 1080,
-8 GB RAM, Android 17 API 37) showed four bottlenecks that upstream `v0.11.0` + `6071077` already
-fix directly and cleanly:
+## Two vetted upstream PRs (both `All stages passed`, zero Major/Minor)
+1. **PR `#3689`** (`gpu/patches/metal2vulkan/`, validated on Mali-G77):
+   - Backports upstream `metal2vulkan` fix treating query-only texture slots as non-reads (avoids
+     unnecessary whole-texture attachment shadow copies; log `#22` showed `29,771` copies / `5.03 GB`).
+   - Skips redundant render-pass fetch restart before the first draw of a rendering instance.
+   - Backports `TRANSFER_WRITE` barrier synchronization for slab copies.
+2. **PR `#4143`** (`gpu/host/frame_hint.hpp`, validated on MediaTek Android 17 kernel 6.6):
+   - Filters exited TIDs before `APerformanceHint_setThreads` (eliminates `EINVAL` and synchronous
+     `/proc` rescans on the present thread).
+   - Re-prunes and retries guest ADPF sessions before shrinking on transient app thread exits.
 
-1. **Cold pipeline compile storm (`38.86 s`, `max 567 ms` per pipeline)** after APK updates wiped
-   cached blobs — fixed upstream by `0b7386b` (#3644: keep Vulkan pipeline blobs across GPU
-   library updates), `e74136f` (#3663: cache permanent pipeline failures), and cold-boot cache
-   throttling.
-2. **Mali r49p1 `0x0c401000` Shared-heap flush churn (`3.27 GB` `rt-shared-flushed-bytes`)** —
-   upstream `v0.11.0` ships `metal2vulkan` `13d88d6e` (114 patches) with native Mali small-floor
-   support, `own_inputs` ordering, `Memoryless` MSAA discard, DMA-BUF zero-copy, Mali r49p1
-   `driver_info_exclude`, and **PanVK** (`Driver.PANVK`, Mesa r11 + `7f70cb6` AFBC fix) selectable
-   in Settings.
-3. **ADPF guest session churn (`guest_session_` recreated 25+ times against the 5-thread PowerHAL
-   cap)** — fixed upstream by `48a73ff` (#3623: keep 1 SpringBoard thread in capped ADPF guest
-   session), `def9b77` (#3668: faster cores for SpringBoard before first swap), `c2b948e` (#3177:
-   QoS→nice), and `f4af617` (#3081: vGPU worker ranking).
-4. **Android LMK kills (`33+` `host signal 9` kills on extensions)** — fixed upstream by `#2915`
-   (jetsam trims only needed extensions) and running small-floor at its native 60 Hz default cap
-   (`Auto`).
-
-## Minimal branch delta over `tiann/iDroid@6071077`
-
-Only two UI-only options + CI workflow are kept on top of pure `6071077`:
-
-1. `.github/workflows/apk-manual.yml` — Linux-only branch APK workflow reusing upstream `tiann/iDroid`
-   run `50593709449`'s verified `ios` artifact (SHA256
-   `e9ef825e3081e088b8d078580e5dc38663589a3a04f7d3346d02240686ee3726`), building Turnip + PanVK +
-   `libadrenotools` with LLVM 20, and signing with `android-signing-key-v2`.
-2. `Settings → Display → Refresh rate`: optional `120 Hz` (`Gpu.RefreshMode.HZ120`) alongside
-   upstream `Auto` (60 Hz default on Mali small-floor), `60 Hz`, and `30 Hz`.
-3. `Settings → Controls → Lock Android system gestures`: optional gesture lock (double-Back
-   within 1 s to exit to Android Home).
+## Minimal branch delta over `tiann/iDroid@2a991cb`
+- `.github/workflows/apk-manual.yml` (reuses upstream `ios` artifact from run `50742288947`,
+  SHA256 `efbeb37005226780f804079f6d7bfefe3e829aa09ec9d03a2f2d56c6fb744343`, builds Turnip + PanVK +
+  `libadrenotools` with LLVM 20, signs with `android-signing-key-v2`).
+- `Settings → Display → Refresh rate`: optional `120 Hz` (`Gpu.RefreshMode.HZ120`) while keeping
+  upstream `Auto` = 60 Hz default on Mali small-floor.

@@ -1,0 +1,1175 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anees Iqbal <hello@aneesiqbal.ai>
+Date: Wed, 16 Dec 2026 06:32:06 -0800
+Subject: [PATCH] Runtime: a slot a function only queries is no read of its
+ pass's attachment
+
+Backport of upstream Metal2Vulkan commit
+7c4aabff2103f5b8b28b9476af4e1ba029cb706f ("Runtime: a slot a function only
+queries is no read of its pass's attachment, in every stage", Anees Iqbal) and
+the runtime test and owned fixture from
+431fb99e653b528015fb26fb1873998d833c3ef4 ("Tests: a slot a function only asks
+the size of, bound to its pass's attachment, is no read (red)", Anees Iqbal),
+adapted to the pinned 13d88d6e tree.
+
+A texture slot whose interface entry samples, reads and writes nothing reads
+no texel, so it is no attachment read: no move to the feedback layout, no copy
+into a shadow, no refusal. The translator lists a slot so when its function
+only asks its width, height, depth, array length, level count or sample count.
+Draws gains `queried`, those slots by table, sorted, built beside `textures`;
+attachment_reads skips them first, across every stage's table. A kernel has no
+attachment, so the rule has nothing to apply to there.
+
+Before, a query-only slot's empty access became Access::Read and
+attachment_reads took the slot as a read: the pass moved the image to the
+feedback layout or copied the whole texture into a shadow, and an unsupported
+stage's query was refused. That move, copy and refusal are removed here. The
+hazard table's Access for such a slot is left as it was.
+
+The skipped slot's element names the texture's home, or the feedback layout
+once the pass moved the image (fill_push). A query performs no memory access
+through it ("Query operations do not access any texels in the image", SPIR-V
+Image Query Instructions), so the descriptor is not dynamically used, which
+the layout rules of VUID-vkCmdDraw-None-09600 and -imageLayout-00344 bind.
+
+Docs: Draws::queried, attachment_reads, the module doc, error.rs's
+DrawKind::AttachmentRead, and the runtime README's Render encoders bullet. The
+new runtime test and fixture carry the gpu/patches dual SPDX identifier for
+iDroid's PR hygiene check.
+
+Host tests pass (focused tests::size_query_reads 1/1 and the runtime suites),
+and the Mali-G77 / Kirin 985 device regression matrix with PanVK r11 passed
+with 0 wrong pixels.
+
+Upstream-Status: Submitted https://github.com/steelbrain/metal2vulkan/commit/7c4aabff2103f5b8b28b9476af4e1ba029cb706f
+Signed-off-by: Anees Iqbal <hello@aneesiqbal.ai>
+Signed-off-by: gamal-sherif <gamal-sherif@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/README.md         |   6 +-
+ crates/metal2vulkan-runtime/src/error.rs      |   2 +
+ crates/metal2vulkan-runtime/src/render.rs     |  12 +
+ .../src/render_encoder.rs                     |  24 +-
+ .../src/tests/indirect.rs                     |   1 +
+ .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
+ crates/metal2vulkan-runtime/src/tests/mod.rs  |   1 +
+ .../src/tests/size_query_reads.rs             | 143 ++++++++
+ .../public/examples/size_queries.air.ll       | 337 ++++++++++++++++++
+ .../fixtures/public/examples/size_queries.ll  | 331 +++++++++++++++++
+ .../public/examples/size_queries.metal        | 110 ++++++
+ 11 files changed, 962 insertions(+), 6 deletions(-)
+ create mode 100644 crates/metal2vulkan-runtime/src/tests/size_query_reads.rs
+ create mode 100644 crates/metal2vulkan-validation/fixtures/public/examples/size_queries.air.ll
+ create mode 100644 crates/metal2vulkan-validation/fixtures/public/examples/size_queries.ll
+ create mode 100644 crates/metal2vulkan-validation/fixtures/public/examples/size_queries.metal
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 42b5498d17bb60cdb5662a0c865e0ccb230f82bc..da01cc913a5f4a503ee1e194bee659e587b7bc10 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -7041,7 +7041,11 @@ cache is answered compile-required on both.
+   target (Floor, Attachment reads): through the attachment feedback loop where the device has it,
+   else through a copy. The texture reaches the
+   attachment's level and layer, the fragment function reads it and nothing writes it, and its
+-  image is a colour render target, which one attachment of the pass renders. A texture in place
++  image is a colour render target, which one attachment of the pass renders. A slot a function of
++  any stage only queries (its width, height, depth, array length, level count or sample count,
++  which the translator lists with no access) reads no texel and is no such read: it moves nothing,
++  copies nothing and is refused nothing, and its element names the texture's home, or the feedback
++  layout once the pass moved the image. A texture in place
+   over a buffer is read through the loop where its linear image took the feedback usage, else
+   through a copy (Memory blocks and buffers); its home is general. Any other image's home is
+   general where it has a storage view (made for shader writes, or of an
+diff --git a/crates/metal2vulkan-runtime/src/error.rs b/crates/metal2vulkan-runtime/src/error.rs
+index b2727535ff7c63c90cbfe487a9d1ed03fd010485..4f30292b7382205b0864a73596d5c13c65291764 100644
+--- a/crates/metal2vulkan-runtime/src/error.rs
++++ b/crates/metal2vulkan-runtime/src/error.rs
+@@ -2269,6 +2269,8 @@ pub enum DrawKind {
+     /// runtime's that holds what the pass renders until its end copies it into the plane (a plane
+     /// whose format the device's `LINEAR` tiling renders only beside other such planes, in a pass
+     /// that sets another attachment beside it or resolves into it).
++    /// A slot a function only queries (its width, height, depth, array length, level count or
++    /// sample count) reads no texel and is never refused so.
+     /// Metal reads a render target through a texture.
+     AttachmentRead,
+     /// A draw through a pipeline state whose fragment function reads a colour attachment
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 6aba1929f01abb774b67c29bb11693165c66bf18..ee130136b6f9c15516ac8ccbdb8b170cc3fb1dff 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -367,6 +367,11 @@ pub(crate) struct Draws {
+     pub(crate) buffers: Vec<(usize, u32, Access)>,
+     /// Each texture slot a function uses, likewise.
+     pub(crate) textures: Vec<(usize, u32, Access)>,
++    /// Each texture slot a function only queries, with its function, sorted: its interface entry
++    /// samples, reads and writes nothing (`TextureAccess`), as a query of its width, height,
++    /// depth, array length, level count or sample count reads no texel. A draw reads no
++    /// attachment of its pass through one (`crate::render_encoder`'s `attachment_reads`).
++    pub(crate) queried: Vec<(usize, u32)>,
+     /// Each texture buffer slot a function uses, with its function: where a texture buffer held as
+     /// words is bound at one, a draw of a content with a words twin runs it
+     /// ([`RenderCompiled::binds_words`]).
+@@ -1794,6 +1799,7 @@ fn draws(
+     }
+     let mut buffers = Vec::new();
+     let mut textures = Vec::new();
++    let mut queried = Vec::new();
+     let mut texel_buffers = Vec::new();
+     let mut usages = Vec::new();
+     let mut storage_reads = Vec::new();
+@@ -1808,6 +1814,10 @@ fn draws(
+             }
+             (SlotClass::Texture, SlotInterface::Texture(texture)) => {
+                 textures.push((at, slot.index, texture_access(texture.access)));
++                let used = texture.access;
++                if !(used.sample || used.read || used.write) {
++                    queried.push((at, slot.index));
++                }
+                 usages.push((at, slot.index, slot_usage(texture)));
+                 if texture.texture_type == metal2vulkan::metal::TextureType::TextureBuffer {
+                     texel_buffers.push((at, slot.index));
+@@ -2051,6 +2061,7 @@ fn draws(
+     };
+     let own_pixel = sorted(|stage| &stage.own_pixel_textures);
+     let in_place_textures = sorted(|stage| &stage.in_place_textures);
++    queried.sort_unstable();
+     const { assert!(metal2vulkan::pipeline::IN_PLACE_COLORS <= u8::BITS) }
+     let mut in_place_colors = 0;
+     for &color in pipeline.stages.iter().flat_map(|s| &s.in_place_colors) {
+@@ -2070,6 +2081,7 @@ fn draws(
+     let draws = Draws {
+         buffers,
+         textures,
++        queried,
+         texel_buffers,
+         usages,
+         storage_reads,
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 066d791f92d123f3824b35d9c053aab66bc90bb7..fded78991048bfa754cb8141a860524dfc7c4b4b 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -39,10 +39,12 @@
+ //!
+ //! A draw may read an attachment of its own pass through a texture, as Metal reads a render target,
+ //! on every device: through the attachment feedback loop where the device has it, else through a
+-//! copy. Its image is a colour render target not in place over a buffer, whose home is general
+-//! where it has a storage view or is its pass's own input, shader-read-only where shaders read it,
+-//! else the attachment layout. An attachment renders at home general or attachment, and a move to
+-//! the feedback layout and back is from and to its home.
++//! copy. A slot a function only queries (its width, height, depth, array length, level count or
++//! sample count) reads no texel and is no such read: it moves, copies and refuses nothing. Its
++//! image is a colour render target not in place over a buffer, whose home is general where it has a
++//! storage view or is its pass's own input, shader-read-only where shaders read it, else the
++//! attachment layout. An attachment renders at home general or attachment, and a move to the
++//! feedback layout and back is from and to its home.
+ //!
+ //! Through the feedback loop: at the pass's first draw that reads the image, the rendering ends,
+ //! one barrier moves the whole image to the feedback layout (its rendered level and layer from the
+@@ -5909,7 +5911,9 @@ impl RenderCommandEncoder {
+     /// reads its image at home, or, once the pass moved the image, in the feedback layout, never
+     /// written, and the pass's first draw that reads an attachment moves its image. Without the
+     /// loop, one that reaches the attachment reads the image's shadow, into which the draw copies
+-    /// what it reads first, and one that reaches neither reads its image at home.
++    /// what it reads first, and one that reaches neither reads its image at home. A slot the
++    /// function only queries (`Draws::queried`) reads no texel and is none of these, in every
++    /// stage: its element is the one a slot that reaches neither names.
+     ///
+     /// A colour attachment the fragment function reads (`Draws::fetched`) is read so through its
+     /// texture, at the fragment's own pixel, and an `RGB10A8_2P_XR10` one whose alpha it reads
+@@ -5934,6 +5938,16 @@ impl RenderCommandEncoder {
+         };
+         let regions = self.pixel_regions();
+         for &(table, slot, access) in &draws.textures {
++            // A slot the function only queries reads no texel ("Query operations do not access
++            // any texels in the image", vkspec 1.4.366, SPIR-V Image Query Instructions): no read
++            // of an attachment. Its element names the texture's home, or the feedback layout once
++            // the pass moved the image (`fill_push`); a query performs no memory access through
++            // it, so the descriptor is not dynamically used ("A descriptor is dynamically used if
++            // any shader invocation executes an instruction that performs any memory access using
++            // the descriptor", VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT).
++            if draws.queried.binary_search(&(table, slot)).is_ok() {
++                continue;
++            }
+             let Some(texture) = tables[table].texture(slot) else {
+                 continue;
+             };
+diff --git a/crates/metal2vulkan-runtime/src/tests/indirect.rs b/crates/metal2vulkan-runtime/src/tests/indirect.rs
+index 0d2ca17d062c87b4fed5524e2ce028e43902f6d7..6901ceafadd1293459fd10b4955315286e059751 100644
+--- a/crates/metal2vulkan-runtime/src/tests/indirect.rs
++++ b/crates/metal2vulkan-runtime/src/tests/indirect.rs
+@@ -96,6 +96,7 @@ fn draws(fields: Vec<(DrawPlace, usize, FieldValue)>) -> Draws {
+     Draws {
+         buffers: Vec::new(),
+         textures: Vec::new(),
++        queried: Vec::new(),
+         texel_buffers: Vec::new(),
+         usages: Vec::new(),
+         storage_reads: Vec::new(),
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 7566298dccd6a18f99e7f34f7a85aec6331f4943..a4a7b9f222b43d92a4354f64a49ae154753b9259 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -968,6 +968,7 @@ labels! {
+     SharedOverPassingAGroup = "shared_over_passing_a_group",
+     SignedZeros = "signed_zeros",
+     SimdNanMinMax = "simd_nan_min_max",
++    SizeQueryReads = "size_query_reads",
+     SlotUsage = "slot_usage",
+     SmallLevels = "small_levels",
+     Spill = "spill",
+diff --git a/crates/metal2vulkan-runtime/src/tests/mod.rs b/crates/metal2vulkan-runtime/src/tests/mod.rs
+index 6e5cfb8430758ae8f341ecaf97d78869f13d41f3..1931ec23b7c39280abc38c6c6c885942e57734f2 100644
+--- a/crates/metal2vulkan-runtime/src/tests/mod.rs
++++ b/crates/metal2vulkan-runtime/src/tests/mod.rs
+@@ -208,6 +208,7 @@ mod shadow;
+ mod signed_zeros;
+ mod simd_nan;
+ mod sites;
++mod size_query_reads;
+ mod slot_usage;
+ mod small_levels;
+ mod spill;
+diff --git a/crates/metal2vulkan-runtime/src/tests/size_query_reads.rs b/crates/metal2vulkan-runtime/src/tests/size_query_reads.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f67321f9fbd15ccb56126f89a9ca3c860c18682b
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/tests/size_query_reads.rs
+@@ -0,0 +1,143 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++//! A draw whose function only asks a texture its own pass renders its size or level count reads no
++//! texel of it, so it reads no attachment: it moves no image to the feedback layout, copies
++//! nothing into a shadow and is refused nothing, from a vertex function and a fragment function
++//! alike, on every device. A query reads no texel (Vulkan's "Query operations do not access any
++//! texels in the image", SPIR-V Image Query Instructions), and the translator lists such a slot
++//! with no access (`TextureAccess` of no sample, read or write).
++//!
++//! `examples/size_queries`' `size_vertex` and `size_fragment` ask texture 0's width, height and
++//! level count and write them as a colour, in steps of 1/255; `corner_vertex` and `seen_fragment`
++//! touch no texture. `llvm-as` assembles them; without it the test skips visibly.
++
++#[cfg(any(m2v_gpu, m2v_cpu_icd))]
++mod on_device {
++    use crate::tests::blit::on_device::settled;
++    use crate::tests::command::on_device::each_device;
++    use crate::tests::draw::on_device::{library, read, readable, run, state, texels, SIDE};
++    use crate::tests::labels::Label;
++    use crate::tests::layouts::{feedback_moves, Recording};
++    use crate::{
++        ColorAttachmentDescriptor, Error, FunctionDescriptor, IndexClass, LoadAction, PixelFormat,
++        PrimitiveType, Region, RenderPassDescriptor, RenderPipelineDescriptor, ScissorRect,
++        StageSource, StoreAction,
++    };
++    use metal2vulkan_devtools::fixtures_dir;
++
++    /// A loaded pass over a shader-read `RGBA8Unorm` render target, red before it: a draw whose
++    /// vertex function asks the target's sizes, handed the target at its texture 0, writes them
++    /// over the top half's scissor; then one whose fragment function asks them, handed the target
++    /// likewise, writes them over the bottom half's. Each half is read and checked separately, so
++    /// neither stage can overwrite the other's answer. Every texel then holds the sizes, 8, 8 and
++    /// 1, on every device, and the pass moves nothing to the feedback layout, reads nothing
++    /// through the loop, copies nothing into a shadow and ends no rendering
++    /// (`Metrics::attachment_loop_reads`, `Metrics::attachment_read_copies`,
++    /// `Metrics::attachment_read_copy_bytes`, `Metrics::rendering_interrupts`, and the moves the
++    /// device's table records). Each device prints its form.
++    #[test]
++    fn every_device_takes_a_size_query_of_its_attachment_as_no_read() {
++        let _recording = Recording::start();
++        let Some(library) = library(&fixtures_dir().join("examples/size_queries.ll")) else {
++            return;
++        };
++        let function = |name: &str| {
++            StageSource::Function(FunctionDescriptor::new(
++                library.function(name).expect("the function"),
++            ))
++        };
++        let render = |vertex: &str, fragment: &str| {
++            let mut d = RenderPipelineDescriptor::new(function(vertex));
++            d.fragment = Some(function(fragment));
++            d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
++            d
++        };
++        let by_vertex = render("size_vertex", "seen_fragment");
++        let by_fragment = render("corner_vertex", "size_fragment");
++        each_device(Label::SizeQueryReads, |name, _, device| {
++            let looped = device.core().feedback_loop;
++            let handle = device.core().device.handle();
++            (device.grant_indices(IndexClass::Texture, 4096, 1))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let by_vertex = state(name, &device, &by_vertex);
++            let by_fragment = state(name, &device, &by_fragment);
++            let color = readable(&device, PixelFormat::RGBA8Unorm, 1, 4096);
++            let red = texels(|_, _| [1.0, 0.0, 0.0, 1.0]);
++            let row = u64::from(SIDE * 4);
++            let whole = Region {
++                origin: [0; 3],
++                size: [SIDE, SIDE, 1],
++            };
++            (color.replace_region(
++                whole,
++                0,
++                0,
++                crate::HostBytes::from(&red[..]),
++                row,
++                row * u64::from(SIDE),
++            ))
++            .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let mut d = RenderPassDescriptor::default();
++            let c = &mut d.color_attachments[0];
++            c.texture = Some(color.clone());
++            c.load_action = LoadAction::Load;
++            c.store_action = StoreAction::Store;
++            let queue = device.new_command_queue(4).expect("a queue");
++            let counters = device.counters();
++            settled(&device);
++            let before = counters.metrics();
++            let moves = feedback_moves(handle);
++            let command_buffer = queue.command_buffer().expect("a command buffer");
++            let mut encoder = (command_buffer.render_command_encoder(&d))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let draw = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
++            let half = |y| ScissorRect {
++                x: 0,
++                y,
++                width: u64::from(SIDE),
++                height: u64::from(SIDE / 2),
++            };
++            draw(encoder.set_render_pipeline_state(&by_vertex));
++            draw(encoder.set_vertex_texture(Some(&color), 0));
++            encoder.set_scissor_rect(half(0));
++            draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
++            draw(encoder.set_render_pipeline_state(&by_fragment));
++            draw(encoder.set_fragment_texture(Some(&color), 0));
++            encoder.set_scissor_rect(half(u64::from(SIDE / 2)));
++            draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
++            encoder.end_encoding();
++            run(name, &command_buffer);
++            let after = counters.metrics();
++            let grown = |m: fn(&crate::Metrics) -> u64| m(&after) - m(&before);
++            let seen = (
++                feedback_moves(handle) - moves,
++                grown(|m| m.attachment_loop_reads),
++                grown(|m| m.attachment_read_copies),
++                grown(|m| m.attachment_read_copy_bytes),
++                grown(|m| m.rendering_interrupts),
++            );
++            println!(
++                "{name}: the loop {looped}: feedback moves, loop reads, shadow copies, their bytes \
++                 and rendering interrupts {seen:?}"
++            );
++            let sizes = [SIDE as u8, SIDE as u8, 1, 255].repeat((SIDE * SIDE) as usize);
++            let found = read(&color, 4);
++            let half = SIDE as usize * (SIDE as usize / 2) * 4;
++            assert_eq!(
++                &found[..half],
++                &sizes[..half],
++                "{name}: the vertex function's query over its own half"
++            );
++            assert_eq!(
++                &found[half..],
++                &sizes[half..],
++                "{name}: the fragment function's query over its own half"
++            );
++            assert_eq!(
++                seen,
++                (0, 0, 0, 0, 0),
++                "{name}: feedback moves, loop reads, shadow copies, their bytes and rendering \
++                 interrupts"
++            );
++        });
++    }
++}
+diff --git a/crates/metal2vulkan-validation/fixtures/public/examples/size_queries.air.ll b/crates/metal2vulkan-validation/fixtures/public/examples/size_queries.air.ll
+new file mode 100644
+index 0000000000000000000000000000000000000000..7b35c9943840cad6c023b3ff53d796a3de6c4f54
+--- /dev/null
++++ b/crates/metal2vulkan-validation/fixtures/public/examples/size_queries.air.ll
+@@ -0,0 +1,337 @@
++; Generated by scripts/regen-air-fixtures from size_queries.metal (typed pointers; xcrun metal-as reassembles it). Do not edit.
++; ModuleID = '-'
++source_filename = "-"
++target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
++target triple = "air64_v28-apple-macosx26.0.0"
++
++%struct._texture_2d_t = type opaque
++%struct.SizePayload = type { i32 }
++%struct._mesh_grid_properties_t = type opaque
++%struct._mesh_t = type opaque
++%struct._texture_3d_t = type opaque
++%struct._texture_2d_array_t = type opaque
++%struct._texture_2d_ms_t = type opaque
++
++@_ZL12size_corners = internal unnamed_addr addrspace(2) constant [3 x <2 x float>] [<2 x float> <float -1.000000e+00, float -1.000000e+00>, <2 x float> <float 3.000000e+00, float -1.000000e+00>, <2 x float> <float -1.000000e+00, float 3.000000e+00>], align 8
++
++; Function Attrs: argmemonly mustprogress nofree nounwind readonly willreturn
++define <{ <4 x float>, <4 x float> }> @size_vertex(%struct._texture_2d_t addrspace(1)* nocapture readonly %0, i32 noundef %1) local_unnamed_addr #0 {
++  %3 = zext i32 %1 to i64
++  %4 = getelementptr inbounds [3 x <2 x float>], [3 x <2 x float>] addrspace(2)* @_ZL12size_corners, i64 0, i64 %3
++  %5 = load <2 x float>, <2 x float> addrspace(2)* %4, align 8, !tbaa !64
++  %6 = shufflevector <2 x float> %5, <2 x float> poison, <4 x i32> <i32 0, i32 1, i32 undef, i32 undef>
++  %7 = shufflevector <4 x float> %6, <4 x float> <float poison, float poison, float 0.000000e+00, float 1.000000e+00>, <4 x i32> <i32 0, i32 1, i32 6, i32 7>
++  %8 = tail call i32 @air.get_width_texture_2d(%struct._texture_2d_t addrspace(1)* nocapture readonly %0, i32 0) #9, !alias.scope !67
++  %9 = tail call fast float @air.convert.f.f32.u.i32(i32 %8) #10
++  %10 = tail call i32 @air.get_height_texture_2d(%struct._texture_2d_t addrspace(1)* nocapture readonly %0, i32 0) #9, !alias.scope !67
++  %11 = tail call fast float @air.convert.f.f32.u.i32(i32 %10) #10
++  %12 = tail call i32 @air.get_num_mip_levels_texture_2d(%struct._texture_2d_t addrspace(1)* nocapture readonly %0) #9, !alias.scope !67
++  %13 = tail call fast float @air.convert.f.f32.u.i32(i32 %12) #10
++  %14 = insertelement <4 x float> <float poison, float poison, float poison, float 2.550000e+02>, float %9, i64 0
++  %15 = insertelement <4 x float> %14, float %11, i64 1
++  %16 = insertelement <4 x float> %15, float %13, i64 2
++  %17 = fmul fast <4 x float> %16, <float 0x3F70101020000000, float 0x3F70101020000000, float 0x3F70101020000000, float 0x3F70101020000000>
++  %18 = insertvalue <{ <4 x float>, <4 x float> }> undef, <4 x float> %7, 0
++  %19 = insertvalue <{ <4 x float>, <4 x float> }> %18, <4 x float> %17, 1
++  ret <{ <4 x float>, <4 x float> }> %19
++}
++
++; Function Attrs: mustprogress nofree norecurse nosync nounwind readnone willreturn
++define <{ <4 x float>, <4 x float> }> @corner_vertex(i32 noundef %0) local_unnamed_addr #1 {
++  %2 = zext i32 %0 to i64
++  %3 = getelementptr inbounds [3 x <2 x float>], [3 x <2 x float>] addrspace(2)* @_ZL12size_corners, i64 0, i64 %2
++  %4 = load <2 x float>, <2 x float> addrspace(2)* %3, align 8, !tbaa !64
++  %5 = shufflevector <2 x float> %4, <2 x float> poison, <4 x i32> <i32 0, i32 1, i32 undef, i32 undef>
++  %6 = shufflevector <4 x float> %5, <4 x float> <float poison, float poison, float 0.000000e+00, float 1.000000e+00>, <4 x i32> <i32 0, i32 1, i32 6, i32 7>
++  %7 = insertvalue <{ <4 x float>, <4 x float> }> undef, <4 x float> %6, 0
++  %8 = insertvalue <{ <4 x float>, <4 x float> }> %7, <4 x float> zeroinitializer, 1
++  ret <{ <4 x float>, <4 x float> }> %8
++}
++
++; Function Attrs: mustprogress nofree norecurse nosync nounwind readnone willreturn
++define <4 x float> @seen_fragment(<4 x float> %0, <4 x float> returned %1) local_unnamed_addr #2 {
++  ret <4 x float> %1
++}
++
++; Function Attrs: argmemonly mustprogress nofree nounwind readonly willreturn
++define <4 x float> @size_fragment(%struct._texture_2d_t addrspace(1)* nocapture readonly %0) local_unnamed_addr #0 {
++  %2 = tail call i32 @air.get_width_texture_2d(%struct._texture_2d_t addrspace(1)* nocapture readonly %0, i32 0) #9, !alias.scope !70
++  %3 = tail call fast float @air.convert.f.f32.u.i32(i32 %2) #10
++  %4 = tail call i32 @air.get_height_texture_2d(%struct._texture_2d_t addrspace(1)* nocapture readonly %0, i32 0) #9, !alias.scope !70
++  %5 = tail call fast float @air.convert.f.f32.u.i32(i32 %4) #10
++  %6 = tail call i32 @air.get_num_mip_levels_texture_2d(%struct._texture_2d_t addrspace(1)* nocapture readonly %0) #9, !alias.scope !70
++  %7 = tail call fast float @air.convert.f.f32.u.i32(i32 %6) #10
++  %8 = insertelement <4 x float> <float poison, float poison, float poison, float 2.550000e+02>, float %3, i64 0
++  %9 = insertelement <4 x float> %8, float %5, i64 1
++  %10 = insertelement <4 x float> %9, float %7, i64 2
++  %11 = fmul fast <4 x float> %10, <float 0x3F70101020000000, float 0x3F70101020000000, float 0x3F70101020000000, float 0x3F70101020000000>
++  ret <4 x float> %11
++}
++
++; Function Attrs: mustprogress nounwind willreturn
++define void @size_object(%struct.SizePayload addrspace(6)* nocapture noundef writeonly align 4 dereferenceable(4) %0, %struct._mesh_grid_properties_t addrspace(3)* %1, i32 noundef %2, %struct._texture_2d_t addrspace(1)* %3) local_unnamed_addr #3 {
++  %5 = icmp eq i32 %2, 0
++  br i1 %5, label %6, label %9
++
++6:                                                ; preds = %4
++  %7 = getelementptr inbounds %struct.SizePayload, %struct.SizePayload addrspace(6)* %0, i64 0, i32 0
++  %8 = tail call i32 @air.get_width_texture_2d(%struct._texture_2d_t addrspace(1)* nocapture readonly %3, i32 0) #9, !alias.scope !73
++  store i32 %8, i32 addrspace(6)* %7, align 4, !tbaa !76
++  tail call void @air.set_threadgroups_per_grid_mesh_properties(%struct._mesh_grid_properties_t addrspace(3)* nocapture %1, <3 x i32> <i32 1, i32 1, i32 1>) #11
++  br label %9
++
++9:                                                ; preds = %6, %4
++  ret void
++}
++
++; Function Attrs: mustprogress nounwind
++define void @size_mesh(%struct._mesh_t addrspace(7)* %0, %struct.SizePayload addrspace(6)* nocapture noundef readonly align 4 dereferenceable(4) %1, i32 noundef %2, %struct._texture_2d_t addrspace(1)* %3) local_unnamed_addr #4 {
++  %5 = icmp eq i32 %2, 0
++  br i1 %5, label %6, label %28
++
++6:                                                ; preds = %4
++  tail call void @air.set_primitive_count_mesh(%struct._mesh_t addrspace(7)* nocapture %0, i32 1) #11
++  %7 = getelementptr inbounds %struct.SizePayload, %struct.SizePayload addrspace(6)* %1, i64 0, i32 0
++  %8 = load i32, i32 addrspace(6)* %7, align 4, !tbaa !76
++  %9 = tail call fast float @air.convert.f.f32.u.i32(i32 %8) #10
++  %10 = tail call i32 @air.get_height_texture_2d(%struct._texture_2d_t addrspace(1)* nocapture readonly %3, i32 0) #9, !alias.scope !79
++  %11 = tail call fast float @air.convert.f.f32.u.i32(i32 %10) #10
++  %12 = tail call i32 @air.get_num_mip_levels_texture_2d(%struct._texture_2d_t addrspace(1)* nocapture readonly %3) #9, !alias.scope !79
++  %13 = tail call fast float @air.convert.f.f32.u.i32(i32 %12) #10
++  %14 = insertelement <4 x float> <float poison, float poison, float poison, float 2.550000e+02>, float %9, i64 0
++  %15 = insertelement <4 x float> %14, float %11, i64 1
++  %16 = insertelement <4 x float> %15, float %13, i64 2
++  %17 = fmul fast <4 x float> %16, <float 0x3F70101020000000, float 0x3F70101020000000, float 0x3F70101020000000, float 0x3F70101020000000>
++  br label %18
++
++18:                                               ; preds = %6, %18
++  %19 = phi i32 [ 0, %6 ], [ %26, %18 ]
++  %20 = zext i32 %19 to i64
++  %21 = getelementptr inbounds [3 x <2 x float>], [3 x <2 x float>] addrspace(2)* @_ZL12size_corners, i64 0, i64 %20
++  %22 = load <2 x float>, <2 x float> addrspace(2)* %21, align 8, !tbaa !64
++  %23 = shufflevector <2 x float> %22, <2 x float> poison, <4 x i32> <i32 0, i32 1, i32 undef, i32 undef>
++  %24 = shufflevector <4 x float> %23, <4 x float> <float poison, float poison, float 0.000000e+00, float 1.000000e+00>, <4 x i32> <i32 0, i32 1, i32 6, i32 7>
++  tail call void @air.set_position_mesh(%struct._mesh_t addrspace(7)* nocapture %0, i32 %19, <4 x float> %24) #11
++  tail call void @air.set_vertex_data_mesh.v4f32(%struct._mesh_t addrspace(7)* nocapture %0, i32 0, i32 %19, <4 x float> %17) #11
++  %25 = trunc i32 %19 to i8
++  tail call void @air.set_index_mesh(%struct._mesh_t addrspace(7)* nocapture %0, i32 %19, i8 %25) #11
++  %26 = add nuw nsw i32 %19, 1
++  %27 = icmp eq i32 %26, 3
++  br i1 %27, label %28, label %18, !llvm.loop !82
++
++28:                                               ; preds = %18, %4
++  ret void
++}
++
++; Function Attrs: mustprogress nofree nosync nounwind readnone willreturn
++declare float @air.convert.f.f32.u.i32(i32) local_unnamed_addr #5
++
++; Function Attrs: argmemonly mustprogress nofree nounwind willreturn
++define void @query_2d(%struct._texture_2d_t addrspace(1)* nocapture readonly %0, <4 x i32> addrspace(1)* nocapture noundef writeonly "air-buffer-no-alias" %1) local_unnamed_addr #6 {
++  %3 = tail call i32 @air.get_width_texture_2d(%struct._texture_2d_t addrspace(1)* nocapture readonly %0, i32 0) #9, !alias.scope !84, !noalias !87
++  %4 = tail call i32 @air.get_height_texture_2d(%struct._texture_2d_t addrspace(1)* nocapture readonly %0, i32 0) #9, !alias.scope !84, !noalias !87
++  %5 = tail call i32 @air.get_num_mip_levels_texture_2d(%struct._texture_2d_t addrspace(1)* nocapture readonly %0) #9, !alias.scope !84, !noalias !87
++  %6 = insertelement <4 x i32> <i32 poison, i32 poison, i32 poison, i32 0>, i32 %3, i64 0
++  %7 = insertelement <4 x i32> %6, i32 %4, i64 1
++  %8 = insertelement <4 x i32> %7, i32 %5, i64 2
++  store <4 x i32> %8, <4 x i32> addrspace(1)* %1, align 16, !tbaa !64, !alias.scope !87, !noalias !84
++  ret void
++}
++
++; Function Attrs: argmemonly mustprogress nofree nounwind willreturn
++define void @query_3d(%struct._texture_3d_t addrspace(1)* nocapture readonly %0, i32 addrspace(1)* nocapture noundef writeonly "air-buffer-no-alias" %1) local_unnamed_addr #6 {
++  %3 = tail call i32 @air.get_depth_texture_3d(%struct._texture_3d_t addrspace(1)* nocapture readonly %0, i32 0) #9, !alias.scope !89, !noalias !92
++  store i32 %3, i32 addrspace(1)* %1, align 4, !tbaa !94, !alias.scope !92, !noalias !89
++  ret void
++}
++
++; Function Attrs: argmemonly mustprogress nofree nounwind willreturn
++define void @query_array(%struct._texture_2d_array_t addrspace(1)* nocapture readonly %0, i32 addrspace(1)* nocapture noundef writeonly "air-buffer-no-alias" %1) local_unnamed_addr #6 {
++  %3 = tail call i32 @air.get_array_size_texture_2d_array(%struct._texture_2d_array_t addrspace(1)* nocapture readonly %0) #9, !alias.scope !95, !noalias !98
++  store i32 %3, i32 addrspace(1)* %1, align 4, !tbaa !94, !alias.scope !98, !noalias !95
++  ret void
++}
++
++; Function Attrs: argmemonly mustprogress nofree nounwind willreturn
++define void @query_samples(%struct._texture_2d_ms_t addrspace(1)* nocapture readonly %0, i32 addrspace(1)* nocapture noundef writeonly "air-buffer-no-alias" %1) local_unnamed_addr #6 {
++  %3 = tail call i32 @air.get_num_samples_texture_2d_ms(%struct._texture_2d_ms_t addrspace(1)* nocapture readonly %0) #9, !alias.scope !100, !noalias !103
++  store i32 %3, i32 addrspace(1)* %1, align 4, !tbaa !94, !alias.scope !103, !noalias !100
++  ret void
++}
++
++; Function Attrs: argmemonly mustprogress nofree nounwind willreturn
++define void @query_read_write(%struct._texture_2d_t addrspace(1)* nocapture readonly %0, i32 addrspace(1)* nocapture noundef writeonly "air-buffer-no-alias" %1) local_unnamed_addr #6 {
++  %3 = tail call i32 @air.get_width_texture_2d(%struct._texture_2d_t addrspace(1)* nocapture readonly %0, i32 0) #9, !alias.scope !105, !noalias !108
++  %4 = tail call i32 @air.get_num_mip_levels_texture_2d(%struct._texture_2d_t addrspace(1)* nocapture readonly %0) #9, !alias.scope !105, !noalias !108
++  %5 = add i32 %4, %3
++  store i32 %5, i32 addrspace(1)* %1, align 4, !tbaa !94, !alias.scope !108, !noalias !105
++  ret void
++}
++
++; Function Attrs: argmemonly mustprogress nounwind willreturn
++declare void @air.set_threadgroups_per_grid_mesh_properties(%struct._mesh_grid_properties_t addrspace(3)* nocapture, <3 x i32>) local_unnamed_addr #7
++
++; Function Attrs: argmemonly mustprogress nofree nounwind readonly willreturn
++declare i32 @air.get_width_texture_2d(%struct._texture_2d_t addrspace(1)* nocapture readonly, i32) local_unnamed_addr #8
++
++; Function Attrs: argmemonly mustprogress nofree nounwind readonly willreturn
++declare i32 @air.get_height_texture_2d(%struct._texture_2d_t addrspace(1)* nocapture readonly, i32) local_unnamed_addr #8
++
++; Function Attrs: argmemonly mustprogress nofree nounwind readonly willreturn
++declare i32 @air.get_num_mip_levels_texture_2d(%struct._texture_2d_t addrspace(1)* nocapture readonly) local_unnamed_addr #8
++
++; Function Attrs: argmemonly mustprogress nounwind willreturn
++declare void @air.set_primitive_count_mesh(%struct._mesh_t addrspace(7)* nocapture, i32) local_unnamed_addr #7
++
++; Function Attrs: argmemonly mustprogress nounwind willreturn
++declare void @air.set_position_mesh(%struct._mesh_t addrspace(7)* nocapture, i32, <4 x float>) local_unnamed_addr #7
++
++; Function Attrs: argmemonly mustprogress nounwind willreturn
++declare void @air.set_vertex_data_mesh.v4f32(%struct._mesh_t addrspace(7)* nocapture, i32, i32, <4 x float>) local_unnamed_addr #7
++
++; Function Attrs: argmemonly mustprogress nounwind willreturn
++declare void @air.set_index_mesh(%struct._mesh_t addrspace(7)* nocapture, i32, i8) local_unnamed_addr #7
++
++; Function Attrs: argmemonly mustprogress nofree nounwind readonly willreturn
++declare i32 @air.get_depth_texture_3d(%struct._texture_3d_t addrspace(1)* nocapture readonly, i32) local_unnamed_addr #8
++
++; Function Attrs: argmemonly mustprogress nofree nounwind readonly willreturn
++declare i32 @air.get_array_size_texture_2d_array(%struct._texture_2d_array_t addrspace(1)* nocapture readonly) local_unnamed_addr #8
++
++; Function Attrs: argmemonly mustprogress nofree nounwind readonly willreturn
++declare i32 @air.get_num_samples_texture_2d_ms(%struct._texture_2d_ms_t addrspace(1)* nocapture readonly) local_unnamed_addr #8
++
++attributes #0 = { argmemonly mustprogress nofree nounwind readonly willreturn "approx-func-fp-math"="true" "frame-pointer"="all" "min-legal-vector-width"="128" "no-builtins" "no-infs-fp-math"="true" "no-nans-fp-math"="true" "no-signed-zeros-fp-math"="true" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "unsafe-fp-math"="true" }
++attributes #1 = { mustprogress nofree norecurse nosync nounwind readnone willreturn "approx-func-fp-math"="true" "frame-pointer"="all" "min-legal-vector-width"="0" "no-builtins" "no-infs-fp-math"="true" "no-nans-fp-math"="true" "no-signed-zeros-fp-math"="true" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "unsafe-fp-math"="true" }
++attributes #2 = { mustprogress nofree norecurse nosync nounwind readnone willreturn "approx-func-fp-math"="true" "frame-pointer"="all" "min-legal-vector-width"="128" "no-builtins" "no-infs-fp-math"="true" "no-nans-fp-math"="true" "no-signed-zeros-fp-math"="true" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "unsafe-fp-math"="true" }
++attributes #3 = { mustprogress nounwind willreturn "approx-func-fp-math"="true" "frame-pointer"="all" "min-legal-vector-width"="96" "no-builtins" "no-infs-fp-math"="true" "no-nans-fp-math"="true" "no-signed-zeros-fp-math"="true" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "unsafe-fp-math"="true" }
++attributes #4 = { mustprogress nounwind "approx-func-fp-math"="true" "frame-pointer"="all" "min-legal-vector-width"="128" "no-builtins" "no-infs-fp-math"="true" "no-nans-fp-math"="true" "no-signed-zeros-fp-math"="true" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "unsafe-fp-math"="true" }
++attributes #5 = { mustprogress nofree nosync nounwind readnone willreturn }
++attributes #6 = { argmemonly mustprogress nofree nounwind willreturn "approx-func-fp-math"="true" "frame-pointer"="all" "min-legal-vector-width"="0" "no-builtins" "no-infs-fp-math"="true" "no-nans-fp-math"="true" "no-signed-zeros-fp-math"="true" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "unsafe-fp-math"="true" }
++attributes #7 = { argmemonly mustprogress nounwind willreturn }
++attributes #8 = { argmemonly mustprogress nofree nounwind readonly willreturn }
++attributes #9 = { argmemonly nounwind readonly willreturn }
++attributes #10 = { nounwind readnone willreturn }
++attributes #11 = { argmemonly nounwind willreturn }
++
++!llvm.module.flags = !{!0, !1, !2, !3, !4, !5, !6, !7, !8}
++!air.vertex = !{!9, !16}
++!air.fragment = !{!19, !25}
++!air.object = !{!27}
++!air.mesh = !{!35}
++!air.kernel = !{!42, !45, !49, !52, !55}
++!air.compile_options = !{!58, !59, !60}
++!llvm.ident = !{!61}
++!air.version = !{!62}
++!air.language_version = !{!63}
++
++!0 = !{i32 2, !"SDK Version", [2 x i32] [i32 27, i32 3]}
++!1 = !{i32 1, !"wchar_size", i32 4}
++!2 = !{i32 7, !"frame-pointer", i32 2}
++!3 = !{i32 7, !"air.max_device_buffers", i32 31}
++!4 = !{i32 7, !"air.max_constant_buffers", i32 31}
++!5 = !{i32 7, !"air.max_threadgroup_buffers", i32 31}
++!6 = !{i32 7, !"air.max_textures", i32 128}
++!7 = !{i32 7, !"air.max_read_write_textures", i32 8}
++!8 = !{i32 7, !"air.max_samplers", i32 16}
++!9 = !{<{ <4 x float>, <4 x float> }> (%struct._texture_2d_t addrspace(1)*, i32)* @size_vertex, !10, !13}
++!10 = !{!11, !12}
++!11 = !{!"air.position", !"air.arg_type_name", !"float4", !"air.arg_name", !"position"}
++!12 = !{!"air.vertex_output", !"generated(5colorDv4_f)", !"air.arg_type_name", !"float4", !"air.arg_name", !"color"}
++!13 = !{!14, !15}
++!14 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"t"}
++!15 = !{i32 1, !"air.vertex_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"id"}
++!16 = !{<{ <4 x float>, <4 x float> }> (i32)* @corner_vertex, !10, !17}
++!17 = !{!18}
++!18 = !{i32 0, !"air.vertex_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"id"}
++!19 = !{<4 x float> (<4 x float>, <4 x float>)* @seen_fragment, !20, !22}
++!20 = !{!21}
++!21 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
++!22 = !{!23, !24}
++!23 = !{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"position", !"air.arg_unused"}
++!24 = !{i32 1, !"air.fragment_input", !"generated(5colorDv4_f)", !"air.flat", !"air.arg_type_name", !"float4", !"air.arg_name", !"color"}
++!25 = !{<4 x float> (%struct._texture_2d_t addrspace(1)*)* @size_fragment, !20, !26}
++!26 = !{!14}
++!27 = !{void (%struct.SizePayload addrspace(6)*, %struct._mesh_grid_properties_t addrspace(3)*, i32, %struct._texture_2d_t addrspace(1)*)* @size_object, !28, !29}
++!28 = !{}
++!29 = !{!30, !32, !33, !34}
++!30 = !{i32 0, !"air.payload", !"air.struct_type_info", !31, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"SizePayload", !"air.arg_name", !"payload"}
++!31 = !{i32 0, i32 4, i32 0, !"uint", !"width"}
++!32 = !{i32 1, !"air.mesh_grid_properties", !"air.arg_type_name", !"mesh_grid_properties", !"air.arg_name", !"grid"}
++!33 = !{i32 2, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"index"}
++!34 = !{i32 3, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"t"}
++!35 = !{void (%struct._mesh_t addrspace(7)*, %struct.SizePayload addrspace(6)*, i32, %struct._texture_2d_t addrspace(1)*)* @size_mesh, !28, !36}
++!36 = !{!37, !41, !33, !34}
++!37 = !{i32 0, !"air.mesh", !38, !"air.arg_type_name", !"mesh<SizeVaryings, void, 3, 1, triangle>", !"air.arg_name", !"out"}
++!38 = !{!"air.mesh_type_info", !39, !28, i32 3, i32 1, !"air.triangle"}
++!39 = !{!11, !40}
++!40 = !{!"air.mesh_vertex_data", i32 0, !"generated(5colorDv4_f)", !"air.arg_type_name", !"float4", !"air.arg_name", !"color"}
++!41 = !{i32 1, !"air.payload", !"air.struct_type_info", !31, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"SizePayload", !"air.arg_name", !"payload"}
++!42 = !{void (%struct._texture_2d_t addrspace(1)*, <4 x i32> addrspace(1)*)* @query_2d, !28, !43}
++!43 = !{!14, !44}
++!44 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"uint4", !"air.arg_name", !"out"}
++!45 = !{void (%struct._texture_3d_t addrspace(1)*, i32 addrspace(1)*)* @query_3d, !28, !46}
++!46 = !{!47, !48}
++!47 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture3d<float, sample>", !"air.arg_name", !"t"}
++!48 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
++!49 = !{void (%struct._texture_2d_array_t addrspace(1)*, i32 addrspace(1)*)* @query_array, !28, !50}
++!50 = !{!51, !48}
++!51 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d_array<float, sample>", !"air.arg_name", !"t"}
++!52 = !{void (%struct._texture_2d_ms_t addrspace(1)*, i32 addrspace(1)*)* @query_samples, !28, !53}
++!53 = !{!54, !48}
++!54 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read", !"air.arg_type_name", !"texture2d_ms<float, read>", !"air.arg_name", !"t"}
++!55 = !{void (%struct._texture_2d_t addrspace(1)*, i32 addrspace(1)*)* @query_read_write, !28, !56}
++!56 = !{!57, !48}
++!57 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.arg_type_name", !"texture2d<float, read_write>", !"air.arg_name", !"t"}
++!58 = !{!"air.compile.denorms_disable"}
++!59 = !{!"air.compile.fast_math_enable"}
++!60 = !{!"air.compile.framebuffer_fetch_enable"}
++!61 = !{!"Apple metal version 32023.928 (metalfe-32023.928.1)"}
++!62 = !{i32 2, i32 8, i32 0}
++!63 = !{!"Metal", i32 4, i32 0, i32 0}
++!64 = !{!65, !65, i64 0}
++!65 = !{!"omnipotent char", !66, i64 0}
++!66 = !{!"Simple C++ TBAA"}
++!67 = !{!68}
++!68 = distinct !{!68, !69, !"air-alias-scope-textures"}
++!69 = distinct !{!69, !"air-alias-scopes(size_vertex)"}
++!70 = !{!71}
++!71 = distinct !{!71, !72, !"air-alias-scope-textures"}
++!72 = distinct !{!72, !"air-alias-scopes(size_fragment)"}
++!73 = !{!74}
++!74 = distinct !{!74, !75, !"air-alias-scope-textures"}
++!75 = distinct !{!75, !"air-alias-scopes(size_object)"}
++!76 = !{!77, !78, i64 0}
++!77 = !{!"_ZTS11SizePayload", !78, i64 0}
++!78 = !{!"int", !65, i64 0}
++!79 = !{!80}
++!80 = distinct !{!80, !81, !"air-alias-scope-textures"}
++!81 = distinct !{!81, !"air-alias-scopes(size_mesh)"}
++!82 = distinct !{!82, !83}
++!83 = !{!"llvm.loop.mustprogress"}
++!84 = !{!85}
++!85 = distinct !{!85, !86, !"air-alias-scope-textures"}
++!86 = distinct !{!86, !"air-alias-scopes(query_2d)"}
++!87 = !{!88}
++!88 = distinct !{!88, !86, !"air-alias-scope-arg(1)"}
++!89 = !{!90}
++!90 = distinct !{!90, !91, !"air-alias-scope-textures"}
++!91 = distinct !{!91, !"air-alias-scopes(query_3d)"}
++!92 = !{!93}
++!93 = distinct !{!93, !91, !"air-alias-scope-arg(1)"}
++!94 = !{!78, !78, i64 0}
++!95 = !{!96}
++!96 = distinct !{!96, !97, !"air-alias-scope-textures"}
++!97 = distinct !{!97, !"air-alias-scopes(query_array)"}
++!98 = !{!99}
++!99 = distinct !{!99, !97, !"air-alias-scope-arg(1)"}
++!100 = !{!101}
++!101 = distinct !{!101, !102, !"air-alias-scope-textures"}
++!102 = distinct !{!102, !"air-alias-scopes(query_samples)"}
++!103 = !{!104}
++!104 = distinct !{!104, !102, !"air-alias-scope-arg(1)"}
++!105 = !{!106}
++!106 = distinct !{!106, !107, !"air-alias-scope-textures"}
++!107 = distinct !{!107, !"air-alias-scopes(query_read_write)"}
++!108 = !{!109}
++!109 = distinct !{!109, !107, !"air-alias-scope-arg(1)"}
+diff --git a/crates/metal2vulkan-validation/fixtures/public/examples/size_queries.ll b/crates/metal2vulkan-validation/fixtures/public/examples/size_queries.ll
+new file mode 100644
+index 0000000000000000000000000000000000000000..2a335e791ffdb5c1ea03871d4a68b49a12ee33bf
+--- /dev/null
++++ b/crates/metal2vulkan-validation/fixtures/public/examples/size_queries.ll
+@@ -0,0 +1,331 @@
++; Generated by scripts/regen-air-fixtures from size_queries.metal (llvm-dis of size_queries.air). Do not edit.
++; ModuleID = '<stdin>'
++source_filename = "-"
++target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
++target triple = "air64_v28-apple-macosx26.0.0"
++
++%struct.SizePayload = type { i32 }
++
++@_ZL12size_corners = internal unnamed_addr addrspace(2) constant [3 x <2 x float>] [<2 x float> splat (float -1.000000e+00), <2 x float> <float 3.000000e+00, float -1.000000e+00>, <2 x float> <float -1.000000e+00, float 3.000000e+00>], align 8
++
++; Function Attrs: mustprogress nofree nounwind willreturn memory(argmem: read)
++define <{ <4 x float>, <4 x float> }> @size_vertex(ptr addrspace(1) readonly captures(none) %0, i32 noundef %1) local_unnamed_addr #0 {
++  %3 = zext i32 %1 to i64
++  %4 = getelementptr inbounds [3 x <2 x float>], ptr addrspace(2) @_ZL12size_corners, i64 0, i64 %3
++  %5 = load <2 x float>, ptr addrspace(2) %4, align 8, !tbaa !64
++  %6 = shufflevector <2 x float> %5, <2 x float> poison, <4 x i32> <i32 0, i32 1, i32 poison, i32 poison>
++  %7 = shufflevector <4 x float> %6, <4 x float> <float poison, float poison, float 0.000000e+00, float 1.000000e+00>, <4 x i32> <i32 0, i32 1, i32 6, i32 7>
++  %8 = tail call i32 @air.get_width_texture_2d(ptr addrspace(1) readonly captures(none) %0, i32 0) #9, !alias.scope !67
++  %9 = tail call fast float @air.convert.f.f32.u.i32(i32 %8) #10
++  %10 = tail call i32 @air.get_height_texture_2d(ptr addrspace(1) readonly captures(none) %0, i32 0) #9, !alias.scope !67
++  %11 = tail call fast float @air.convert.f.f32.u.i32(i32 %10) #10
++  %12 = tail call i32 @air.get_num_mip_levels_texture_2d(ptr addrspace(1) readonly captures(none) %0) #9, !alias.scope !67
++  %13 = tail call fast float @air.convert.f.f32.u.i32(i32 %12) #10
++  %14 = insertelement <4 x float> <float poison, float poison, float poison, float 2.550000e+02>, float %9, i64 0
++  %15 = insertelement <4 x float> %14, float %11, i64 1
++  %16 = insertelement <4 x float> %15, float %13, i64 2
++  %17 = fmul fast <4 x float> %16, splat (float 0x3F70101020000000)
++  %18 = insertvalue <{ <4 x float>, <4 x float> }> undef, <4 x float> %7, 0
++  %19 = insertvalue <{ <4 x float>, <4 x float> }> %18, <4 x float> %17, 1
++  ret <{ <4 x float>, <4 x float> }> %19
++}
++
++; Function Attrs: mustprogress nofree norecurse nosync nounwind willreturn memory(none)
++define <{ <4 x float>, <4 x float> }> @corner_vertex(i32 noundef %0) local_unnamed_addr #1 {
++  %2 = zext i32 %0 to i64
++  %3 = getelementptr inbounds [3 x <2 x float>], ptr addrspace(2) @_ZL12size_corners, i64 0, i64 %2
++  %4 = load <2 x float>, ptr addrspace(2) %3, align 8, !tbaa !64
++  %5 = shufflevector <2 x float> %4, <2 x float> poison, <4 x i32> <i32 0, i32 1, i32 poison, i32 poison>
++  %6 = shufflevector <4 x float> %5, <4 x float> <float poison, float poison, float 0.000000e+00, float 1.000000e+00>, <4 x i32> <i32 0, i32 1, i32 6, i32 7>
++  %7 = insertvalue <{ <4 x float>, <4 x float> }> undef, <4 x float> %6, 0
++  %8 = insertvalue <{ <4 x float>, <4 x float> }> %7, <4 x float> zeroinitializer, 1
++  ret <{ <4 x float>, <4 x float> }> %8
++}
++
++; Function Attrs: mustprogress nofree norecurse nosync nounwind willreturn memory(none)
++define <4 x float> @seen_fragment(<4 x float> %0, <4 x float> returned %1) local_unnamed_addr #2 {
++  ret <4 x float> %1
++}
++
++; Function Attrs: mustprogress nofree nounwind willreturn memory(argmem: read)
++define <4 x float> @size_fragment(ptr addrspace(1) readonly captures(none) %0) local_unnamed_addr #0 {
++  %2 = tail call i32 @air.get_width_texture_2d(ptr addrspace(1) readonly captures(none) %0, i32 0) #9, !alias.scope !70
++  %3 = tail call fast float @air.convert.f.f32.u.i32(i32 %2) #10
++  %4 = tail call i32 @air.get_height_texture_2d(ptr addrspace(1) readonly captures(none) %0, i32 0) #9, !alias.scope !70
++  %5 = tail call fast float @air.convert.f.f32.u.i32(i32 %4) #10
++  %6 = tail call i32 @air.get_num_mip_levels_texture_2d(ptr addrspace(1) readonly captures(none) %0) #9, !alias.scope !70
++  %7 = tail call fast float @air.convert.f.f32.u.i32(i32 %6) #10
++  %8 = insertelement <4 x float> <float poison, float poison, float poison, float 2.550000e+02>, float %3, i64 0
++  %9 = insertelement <4 x float> %8, float %5, i64 1
++  %10 = insertelement <4 x float> %9, float %7, i64 2
++  %11 = fmul fast <4 x float> %10, splat (float 0x3F70101020000000)
++  ret <4 x float> %11
++}
++
++; Function Attrs: mustprogress nounwind willreturn
++define void @size_object(ptr addrspace(6) noundef writeonly align 4 captures(none) dereferenceable(4) %0, ptr addrspace(3) %1, i32 noundef %2, ptr addrspace(1) %3) local_unnamed_addr #3 {
++  %5 = icmp eq i32 %2, 0
++  br i1 %5, label %6, label %9
++
++6:                                                ; preds = %4
++  %7 = getelementptr inbounds %struct.SizePayload, ptr addrspace(6) %0, i64 0, i32 0
++  %8 = tail call i32 @air.get_width_texture_2d(ptr addrspace(1) readonly captures(none) %3, i32 0) #9, !alias.scope !73
++  store i32 %8, ptr addrspace(6) %7, align 4, !tbaa !76
++  tail call void @air.set_threadgroups_per_grid_mesh_properties(ptr addrspace(3) captures(none) %1, <3 x i32> splat (i32 1)) #11
++  br label %9
++
++9:                                                ; preds = %6, %4
++  ret void
++}
++
++; Function Attrs: mustprogress nounwind
++define void @size_mesh(ptr addrspace(7) %0, ptr addrspace(6) noundef readonly align 4 captures(none) dereferenceable(4) %1, i32 noundef %2, ptr addrspace(1) %3) local_unnamed_addr #4 {
++  %5 = icmp eq i32 %2, 0
++  br i1 %5, label %6, label %28
++
++6:                                                ; preds = %4
++  tail call void @air.set_primitive_count_mesh(ptr addrspace(7) captures(none) %0, i32 1) #11
++  %7 = getelementptr inbounds %struct.SizePayload, ptr addrspace(6) %1, i64 0, i32 0
++  %8 = load i32, ptr addrspace(6) %7, align 4, !tbaa !76
++  %9 = tail call fast float @air.convert.f.f32.u.i32(i32 %8) #10
++  %10 = tail call i32 @air.get_height_texture_2d(ptr addrspace(1) readonly captures(none) %3, i32 0) #9, !alias.scope !79
++  %11 = tail call fast float @air.convert.f.f32.u.i32(i32 %10) #10
++  %12 = tail call i32 @air.get_num_mip_levels_texture_2d(ptr addrspace(1) readonly captures(none) %3) #9, !alias.scope !79
++  %13 = tail call fast float @air.convert.f.f32.u.i32(i32 %12) #10
++  %14 = insertelement <4 x float> <float poison, float poison, float poison, float 2.550000e+02>, float %9, i64 0
++  %15 = insertelement <4 x float> %14, float %11, i64 1
++  %16 = insertelement <4 x float> %15, float %13, i64 2
++  %17 = fmul fast <4 x float> %16, splat (float 0x3F70101020000000)
++  br label %18
++
++18:                                               ; preds = %18, %6
++  %19 = phi i32 [ 0, %6 ], [ %26, %18 ]
++  %20 = zext i32 %19 to i64
++  %21 = getelementptr inbounds [3 x <2 x float>], ptr addrspace(2) @_ZL12size_corners, i64 0, i64 %20
++  %22 = load <2 x float>, ptr addrspace(2) %21, align 8, !tbaa !64
++  %23 = shufflevector <2 x float> %22, <2 x float> poison, <4 x i32> <i32 0, i32 1, i32 poison, i32 poison>
++  %24 = shufflevector <4 x float> %23, <4 x float> <float poison, float poison, float 0.000000e+00, float 1.000000e+00>, <4 x i32> <i32 0, i32 1, i32 6, i32 7>
++  tail call void @air.set_position_mesh(ptr addrspace(7) captures(none) %0, i32 %19, <4 x float> %24) #11
++  tail call void @air.set_vertex_data_mesh.v4f32(ptr addrspace(7) captures(none) %0, i32 0, i32 %19, <4 x float> %17) #11
++  %25 = trunc i32 %19 to i8
++  tail call void @air.set_index_mesh(ptr addrspace(7) captures(none) %0, i32 %19, i8 %25) #11
++  %26 = add nuw nsw i32 %19, 1
++  %27 = icmp eq i32 %26, 3
++  br i1 %27, label %28, label %18, !llvm.loop !82
++
++28:                                               ; preds = %18, %4
++  ret void
++}
++
++; Function Attrs: mustprogress nofree nosync nounwind willreturn memory(none)
++declare float @air.convert.f.f32.u.i32(i32) local_unnamed_addr #5
++
++; Function Attrs: mustprogress nofree nounwind willreturn memory(argmem: readwrite)
++define void @query_2d(ptr addrspace(1) readonly captures(none) %0, ptr addrspace(1) noundef writeonly captures(none) "air-buffer-no-alias" %1) local_unnamed_addr #6 {
++  %3 = tail call i32 @air.get_width_texture_2d(ptr addrspace(1) readonly captures(none) %0, i32 0) #9, !alias.scope !84, !noalias !87
++  %4 = tail call i32 @air.get_height_texture_2d(ptr addrspace(1) readonly captures(none) %0, i32 0) #9, !alias.scope !84, !noalias !87
++  %5 = tail call i32 @air.get_num_mip_levels_texture_2d(ptr addrspace(1) readonly captures(none) %0) #9, !alias.scope !84, !noalias !87
++  %6 = insertelement <4 x i32> <i32 poison, i32 poison, i32 poison, i32 0>, i32 %3, i64 0
++  %7 = insertelement <4 x i32> %6, i32 %4, i64 1
++  %8 = insertelement <4 x i32> %7, i32 %5, i64 2
++  store <4 x i32> %8, ptr addrspace(1) %1, align 16, !tbaa !64, !alias.scope !87, !noalias !84
++  ret void
++}
++
++; Function Attrs: mustprogress nofree nounwind willreturn memory(argmem: readwrite)
++define void @query_3d(ptr addrspace(1) readonly captures(none) %0, ptr addrspace(1) noundef writeonly captures(none) "air-buffer-no-alias" %1) local_unnamed_addr #6 {
++  %3 = tail call i32 @air.get_depth_texture_3d(ptr addrspace(1) readonly captures(none) %0, i32 0) #9, !alias.scope !89, !noalias !92
++  store i32 %3, ptr addrspace(1) %1, align 4, !tbaa !94, !alias.scope !92, !noalias !89
++  ret void
++}
++
++; Function Attrs: mustprogress nofree nounwind willreturn memory(argmem: readwrite)
++define void @query_array(ptr addrspace(1) readonly captures(none) %0, ptr addrspace(1) noundef writeonly captures(none) "air-buffer-no-alias" %1) local_unnamed_addr #6 {
++  %3 = tail call i32 @air.get_array_size_texture_2d_array(ptr addrspace(1) readonly captures(none) %0) #9, !alias.scope !95, !noalias !98
++  store i32 %3, ptr addrspace(1) %1, align 4, !tbaa !94, !alias.scope !98, !noalias !95
++  ret void
++}
++
++; Function Attrs: mustprogress nofree nounwind willreturn memory(argmem: readwrite)
++define void @query_samples(ptr addrspace(1) readonly captures(none) %0, ptr addrspace(1) noundef writeonly captures(none) "air-buffer-no-alias" %1) local_unnamed_addr #6 {
++  %3 = tail call i32 @air.get_num_samples_texture_2d_ms(ptr addrspace(1) readonly captures(none) %0) #9, !alias.scope !100, !noalias !103
++  store i32 %3, ptr addrspace(1) %1, align 4, !tbaa !94, !alias.scope !103, !noalias !100
++  ret void
++}
++
++; Function Attrs: mustprogress nofree nounwind willreturn memory(argmem: readwrite)
++define void @query_read_write(ptr addrspace(1) readonly captures(none) %0, ptr addrspace(1) noundef writeonly captures(none) "air-buffer-no-alias" %1) local_unnamed_addr #6 {
++  %3 = tail call i32 @air.get_width_texture_2d(ptr addrspace(1) readonly captures(none) %0, i32 0) #9, !alias.scope !105, !noalias !108
++  %4 = tail call i32 @air.get_num_mip_levels_texture_2d(ptr addrspace(1) readonly captures(none) %0) #9, !alias.scope !105, !noalias !108
++  %5 = add i32 %4, %3
++  store i32 %5, ptr addrspace(1) %1, align 4, !tbaa !94, !alias.scope !108, !noalias !105
++  ret void
++}
++
++; Function Attrs: mustprogress nounwind willreturn memory(argmem: readwrite)
++declare void @air.set_threadgroups_per_grid_mesh_properties(ptr addrspace(3) captures(none), <3 x i32>) local_unnamed_addr #7
++
++; Function Attrs: mustprogress nofree nounwind willreturn memory(argmem: read)
++declare i32 @air.get_width_texture_2d(ptr addrspace(1) readonly captures(none), i32) local_unnamed_addr #8
++
++; Function Attrs: mustprogress nofree nounwind willreturn memory(argmem: read)
++declare i32 @air.get_height_texture_2d(ptr addrspace(1) readonly captures(none), i32) local_unnamed_addr #8
++
++; Function Attrs: mustprogress nofree nounwind willreturn memory(argmem: read)
++declare i32 @air.get_num_mip_levels_texture_2d(ptr addrspace(1) readonly captures(none)) local_unnamed_addr #8
++
++; Function Attrs: mustprogress nounwind willreturn memory(argmem: readwrite)
++declare void @air.set_primitive_count_mesh(ptr addrspace(7) captures(none), i32) local_unnamed_addr #7
++
++; Function Attrs: mustprogress nounwind willreturn memory(argmem: readwrite)
++declare void @air.set_position_mesh(ptr addrspace(7) captures(none), i32, <4 x float>) local_unnamed_addr #7
++
++; Function Attrs: mustprogress nounwind willreturn memory(argmem: readwrite)
++declare void @air.set_vertex_data_mesh.v4f32(ptr addrspace(7) captures(none), i32, i32, <4 x float>) local_unnamed_addr #7
++
++; Function Attrs: mustprogress nounwind willreturn memory(argmem: readwrite)
++declare void @air.set_index_mesh(ptr addrspace(7) captures(none), i32, i8) local_unnamed_addr #7
++
++; Function Attrs: mustprogress nofree nounwind willreturn memory(argmem: read)
++declare i32 @air.get_depth_texture_3d(ptr addrspace(1) readonly captures(none), i32) local_unnamed_addr #8
++
++; Function Attrs: mustprogress nofree nounwind willreturn memory(argmem: read)
++declare i32 @air.get_array_size_texture_2d_array(ptr addrspace(1) readonly captures(none)) local_unnamed_addr #8
++
++; Function Attrs: mustprogress nofree nounwind willreturn memory(argmem: read)
++declare i32 @air.get_num_samples_texture_2d_ms(ptr addrspace(1) readonly captures(none)) local_unnamed_addr #8
++
++attributes #0 = { mustprogress nofree nounwind willreturn memory(argmem: read) "approx-func-fp-math"="true" "frame-pointer"="all" "min-legal-vector-width"="128" "no-builtins" "no-infs-fp-math"="true" "no-nans-fp-math"="true" "no-signed-zeros-fp-math"="true" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "unsafe-fp-math"="true" }
++attributes #1 = { mustprogress nofree norecurse nosync nounwind willreturn memory(none) "approx-func-fp-math"="true" "frame-pointer"="all" "min-legal-vector-width"="0" "no-builtins" "no-infs-fp-math"="true" "no-nans-fp-math"="true" "no-signed-zeros-fp-math"="true" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "unsafe-fp-math"="true" }
++attributes #2 = { mustprogress nofree norecurse nosync nounwind willreturn memory(none) "approx-func-fp-math"="true" "frame-pointer"="all" "min-legal-vector-width"="128" "no-builtins" "no-infs-fp-math"="true" "no-nans-fp-math"="true" "no-signed-zeros-fp-math"="true" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "unsafe-fp-math"="true" }
++attributes #3 = { mustprogress nounwind willreturn "approx-func-fp-math"="true" "frame-pointer"="all" "min-legal-vector-width"="96" "no-builtins" "no-infs-fp-math"="true" "no-nans-fp-math"="true" "no-signed-zeros-fp-math"="true" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "unsafe-fp-math"="true" }
++attributes #4 = { mustprogress nounwind "approx-func-fp-math"="true" "frame-pointer"="all" "min-legal-vector-width"="128" "no-builtins" "no-infs-fp-math"="true" "no-nans-fp-math"="true" "no-signed-zeros-fp-math"="true" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "unsafe-fp-math"="true" }
++attributes #5 = { mustprogress nofree nosync nounwind willreturn memory(none) }
++attributes #6 = { mustprogress nofree nounwind willreturn memory(argmem: readwrite) "approx-func-fp-math"="true" "frame-pointer"="all" "min-legal-vector-width"="0" "no-builtins" "no-infs-fp-math"="true" "no-nans-fp-math"="true" "no-signed-zeros-fp-math"="true" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "unsafe-fp-math"="true" }
++attributes #7 = { mustprogress nounwind willreturn memory(argmem: readwrite) }
++attributes #8 = { mustprogress nofree nounwind willreturn memory(argmem: read) }
++attributes #9 = { nounwind willreturn memory(argmem: read) }
++attributes #10 = { nounwind willreturn memory(none) }
++attributes #11 = { nounwind willreturn memory(argmem: readwrite) }
++
++!llvm.module.flags = !{!0, !1, !2, !3, !4, !5, !6, !7, !8}
++!air.vertex = !{!9, !16}
++!air.fragment = !{!19, !25}
++!air.object = !{!27}
++!air.mesh = !{!35}
++!air.kernel = !{!42, !45, !49, !52, !55}
++!air.compile_options = !{!58, !59, !60}
++!llvm.ident = !{!61}
++!air.version = !{!62}
++!air.language_version = !{!63}
++
++!0 = !{i32 2, !"SDK Version", [2 x i32] [i32 27, i32 3]}
++!1 = !{i32 1, !"wchar_size", i32 4}
++!2 = !{i32 7, !"frame-pointer", i32 2}
++!3 = !{i32 7, !"air.max_device_buffers", i32 31}
++!4 = !{i32 7, !"air.max_constant_buffers", i32 31}
++!5 = !{i32 7, !"air.max_threadgroup_buffers", i32 31}
++!6 = !{i32 7, !"air.max_textures", i32 128}
++!7 = !{i32 7, !"air.max_read_write_textures", i32 8}
++!8 = !{i32 7, !"air.max_samplers", i32 16}
++!9 = !{ptr @size_vertex, !10, !13}
++!10 = !{!11, !12}
++!11 = !{!"air.position", !"air.arg_type_name", !"float4", !"air.arg_name", !"position"}
++!12 = !{!"air.vertex_output", !"generated(5colorDv4_f)", !"air.arg_type_name", !"float4", !"air.arg_name", !"color"}
++!13 = !{!14, !15}
++!14 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"t"}
++!15 = !{i32 1, !"air.vertex_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"id"}
++!16 = !{ptr @corner_vertex, !10, !17}
++!17 = !{!18}
++!18 = !{i32 0, !"air.vertex_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"id"}
++!19 = !{ptr @seen_fragment, !20, !22}
++!20 = !{!21}
++!21 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
++!22 = !{!23, !24}
++!23 = !{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"position", !"air.arg_unused"}
++!24 = !{i32 1, !"air.fragment_input", !"generated(5colorDv4_f)", !"air.flat", !"air.arg_type_name", !"float4", !"air.arg_name", !"color"}
++!25 = !{ptr @size_fragment, !20, !26}
++!26 = !{!14}
++!27 = !{ptr @size_object, !28, !29}
++!28 = !{}
++!29 = !{!30, !32, !33, !34}
++!30 = !{i32 0, !"air.payload", !"air.struct_type_info", !31, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"SizePayload", !"air.arg_name", !"payload"}
++!31 = !{i32 0, i32 4, i32 0, !"uint", !"width"}
++!32 = !{i32 1, !"air.mesh_grid_properties", !"air.arg_type_name", !"mesh_grid_properties", !"air.arg_name", !"grid"}
++!33 = !{i32 2, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"index"}
++!34 = !{i32 3, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"t"}
++!35 = !{ptr @size_mesh, !28, !36}
++!36 = !{!37, !41, !33, !34}
++!37 = !{i32 0, !"air.mesh", !38, !"air.arg_type_name", !"mesh<SizeVaryings, void, 3, 1, triangle>", !"air.arg_name", !"out"}
++!38 = !{!"air.mesh_type_info", !39, !28, i32 3, i32 1, !"air.triangle"}
++!39 = !{!11, !40}
++!40 = !{!"air.mesh_vertex_data", i32 0, !"generated(5colorDv4_f)", !"air.arg_type_name", !"float4", !"air.arg_name", !"color"}
++!41 = !{i32 1, !"air.payload", !"air.struct_type_info", !31, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"SizePayload", !"air.arg_name", !"payload"}
++!42 = !{ptr @query_2d, !28, !43}
++!43 = !{!14, !44}
++!44 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"uint4", !"air.arg_name", !"out"}
++!45 = !{ptr @query_3d, !28, !46}
++!46 = !{!47, !48}
++!47 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture3d<float, sample>", !"air.arg_name", !"t"}
++!48 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
++!49 = !{ptr @query_array, !28, !50}
++!50 = !{!51, !48}
++!51 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d_array<float, sample>", !"air.arg_name", !"t"}
++!52 = !{ptr @query_samples, !28, !53}
++!53 = !{!54, !48}
++!54 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read", !"air.arg_type_name", !"texture2d_ms<float, read>", !"air.arg_name", !"t"}
++!55 = !{ptr @query_read_write, !28, !56}
++!56 = !{!57, !48}
++!57 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.arg_type_name", !"texture2d<float, read_write>", !"air.arg_name", !"t"}
++!58 = !{!"air.compile.denorms_disable"}
++!59 = !{!"air.compile.fast_math_enable"}
++!60 = !{!"air.compile.framebuffer_fetch_enable"}
++!61 = !{!"Apple metal version 32023.928 (metalfe-32023.928.1)"}
++!62 = !{i32 2, i32 8, i32 0}
++!63 = !{!"Metal", i32 4, i32 0, i32 0}
++!64 = !{!65, !65, i64 0}
++!65 = !{!"omnipotent char", !66, i64 0}
++!66 = !{!"Simple C++ TBAA"}
++!67 = !{!68}
++!68 = distinct !{!68, !69, !"air-alias-scope-textures"}
++!69 = distinct !{!69, !"air-alias-scopes(size_vertex)"}
++!70 = !{!71}
++!71 = distinct !{!71, !72, !"air-alias-scope-textures"}
++!72 = distinct !{!72, !"air-alias-scopes(size_fragment)"}
++!73 = !{!74}
++!74 = distinct !{!74, !75, !"air-alias-scope-textures"}
++!75 = distinct !{!75, !"air-alias-scopes(size_object)"}
++!76 = !{!77, !78, i64 0}
++!77 = !{!"_ZTS11SizePayload", !78, i64 0}
++!78 = !{!"int", !65, i64 0}
++!79 = !{!80}
++!80 = distinct !{!80, !81, !"air-alias-scope-textures"}
++!81 = distinct !{!81, !"air-alias-scopes(size_mesh)"}
++!82 = distinct !{!82, !83}
++!83 = !{!"llvm.loop.mustprogress"}
++!84 = !{!85}
++!85 = distinct !{!85, !86, !"air-alias-scope-textures"}
++!86 = distinct !{!86, !"air-alias-scopes(query_2d)"}
++!87 = !{!88}
++!88 = distinct !{!88, !86, !"air-alias-scope-arg(1)"}
++!89 = !{!90}
++!90 = distinct !{!90, !91, !"air-alias-scope-textures"}
++!91 = distinct !{!91, !"air-alias-scopes(query_3d)"}
++!92 = !{!93}
++!93 = distinct !{!93, !91, !"air-alias-scope-arg(1)"}
++!94 = !{!78, !78, i64 0}
++!95 = !{!96}
++!96 = distinct !{!96, !97, !"air-alias-scope-textures"}
++!97 = distinct !{!97, !"air-alias-scopes(query_array)"}
++!98 = !{!99}
++!99 = distinct !{!99, !97, !"air-alias-scope-arg(1)"}
++!100 = !{!101}
++!101 = distinct !{!101, !102, !"air-alias-scope-textures"}
++!102 = distinct !{!102, !"air-alias-scopes(query_samples)"}
++!103 = !{!104}
++!104 = distinct !{!104, !102, !"air-alias-scope-arg(1)"}
++!105 = !{!106}
++!106 = distinct !{!106, !107, !"air-alias-scope-textures"}
++!107 = distinct !{!107, !"air-alias-scopes(query_read_write)"}
++!108 = !{!109}
++!109 = distinct !{!109, !107, !"air-alias-scope-arg(1)"}
+diff --git a/crates/metal2vulkan-validation/fixtures/public/examples/size_queries.metal b/crates/metal2vulkan-validation/fixtures/public/examples/size_queries.metal
+new file mode 100644
+index 0000000000000000000000000000000000000000..5af463a67bb28daa34cf2e47e6bad75b47d14da1
+--- /dev/null
++++ b/crates/metal2vulkan-validation/fixtures/public/examples/size_queries.metal
+@@ -0,0 +1,110 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++// Owned fixture: functions that ask texture 0 its width, height, depth, array length, level count
++// or sample count and read none of its texels, for the runtime lane's test of a slot a function
++// only queries, bound to the attachment its pass renders, and the translator's test that such a
++// slot's interface entry has no access. Written from scratch for this repository;
++// `scripts/regen-air-fixtures/regen-air-fixtures.sh --dir examples size_queries` compiles it. No
++// translator sweep reads this directory.
++#include <metal_stdlib>
++using namespace metal;
++
++struct SizeVaryings {
++    float4 position [[position]];
++    float4 color [[flat]];
++};
++
++constant float2 size_corners[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
++
++// A texture's width, height and level count as a colour, each in steps of 1/255, alpha 1.
++static float4 size_color(texture2d<float> t) {
++    return float4(float(t.get_width()), float(t.get_height()), float(t.get_num_mip_levels()),
++                  255.0) / 255.0;
++}
++
++// The triangle over the target, its colour texture 0's sizes.
++vertex SizeVaryings size_vertex(texture2d<float> t [[texture(0)]], uint id [[vertex_id]]) {
++    SizeVaryings out;
++    out.position = float4(size_corners[id], 0.0, 1.0);
++    out.color = size_color(t);
++    return out;
++}
++
++// The triangle over the target, its colour transparent black.
++vertex SizeVaryings corner_vertex(uint id [[vertex_id]]) {
++    SizeVaryings out;
++    out.position = float4(size_corners[id], 0.0, 1.0);
++    out.color = float4(0.0);
++    return out;
++}
++
++// The vertex colour.
++fragment float4 seen_fragment(SizeVaryings in [[stage_in]]) {
++    return in.color;
++}
++
++// Texture 0's sizes.
++fragment float4 size_fragment(texture2d<float> t [[texture(0)]]) {
++    return size_color(t);
++}
++
++struct SizePayload {
++    uint width;
++};
++
++// One mesh threadgroup, its payload texture 0's width.
++[[object]] void size_object(object_data SizePayload &payload [[payload]],
++                            mesh_grid_properties grid,
++                            uint index [[thread_index_in_threadgroup]],
++                            texture2d<float> t [[texture(0)]]) {
++    if (index == 0) {
++        payload.width = t.get_width();
++        grid.set_threadgroups_per_grid(uint3(1, 1, 1));
++    }
++}
++
++using SizeTriangle = metal::mesh<SizeVaryings, void, 3, 1, topology::triangle>;
++
++// One triangle over the target, from thread 0: its colour the payload's width, texture 0's height
++// and level count.
++[[mesh]] void size_mesh(SizeTriangle out, const object_data SizePayload &payload [[payload]],
++                        uint index [[thread_index_in_threadgroup]],
++                        texture2d<float> t [[texture(0)]]) {
++    if (index == 0) {
++        out.set_primitive_count(1);
++        float4 color = float4(float(payload.width), float(t.get_height()),
++                              float(t.get_num_mip_levels()), 255.0) / 255.0;
++        for (uint i = 0; i < 3; i++) {
++            SizeVaryings v;
++            v.position = float4(size_corners[i], 0.0, 1.0);
++            v.color = color;
++            out.set_vertex(i, v);
++            out.set_index(i, i);
++        }
++    }
++}
++
++// A 2D texture's width, height and level count.
++kernel void query_2d(texture2d<float> t [[texture(0)]], device uint4 *out [[buffer(0)]]) {
++    out[0] = uint4(t.get_width(), t.get_height(), t.get_num_mip_levels(), 0);
++}
++
++// A 3D texture's depth.
++kernel void query_3d(texture3d<float> t [[texture(0)]], device uint *out [[buffer(0)]]) {
++    out[0] = t.get_depth();
++}
++
++// A 2D array texture's array length.
++kernel void query_array(texture2d_array<float> t [[texture(0)]], device uint *out [[buffer(0)]]) {
++    out[0] = t.get_array_size();
++}
++
++// A 2D multisample texture's sample count.
++kernel void query_samples(texture2d_ms<float> t [[texture(0)]], device uint *out [[buffer(0)]]) {
++    out[0] = t.get_num_samples();
++}
++
++// A read-write 2D texture's width and level count.
++kernel void query_read_write(texture2d<float, access::read_write> t [[texture(0)]],
++                             device uint *out [[buffer(0)]]) {
++    out[0] = t.get_width() + t.get_num_mip_levels();
++}

@@ -1,0 +1,194 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anees Iqbal <hello@aneesiqbal.ai>
+Date: Wed, 16 Dec 2026 20:06:08 -0800
+Subject: [PATCH] Runtime: a copy's slab barrier orders each slab's writes
+ before the next one's
+
+Backport of upstream Metal2Vulkan commit
+a4b500a352cdfbd9205ece3e3acc02ed65b975f1 ("Runtime: a copy's slab barrier
+orders each slab's writes before the next one's", Anees Iqbal), adapted to the
+pinned 13d88d6e tree, with a focused unit test for between()'s stage and access
+masks.
+
+A copy between a buffer and a texture in place over its bytes whose region is
+cut across its rows (slabs along x, the far end first) records one copy command
+a slab with between() between two: until now an execution dependency alone,
+copy stage to copy stage, as every hazard between two slabs is a write after a
+read. Under the validation layer's synchronization validation,
+every_device_copies_between_a_buffer_and_a_texture_over_it_from_the_source_before_the_copy
+failed with two SYNC-HAZARD-WRITE-AFTER-WRITE messages naming two slabs that
+write the buffer. By the addressing of a copy between a buffer and an image
+(the Vulkan specification's "Copying Data Between Buffers and Images",
+rowExtent from bufferRowLength), no two of those slabs write one byte: each
+writes 64 bytes of each row.
+
+As the one form, between() now also carries the write-to-write memory
+dependency: the copy stage and TRANSFER_WRITE on both sides, in the same
+barrier. No region is split, and no barrier is added. between() is shared by
+the three copies that take slabs or chunks, each recording only copy commands
+at the copy stage, whose writes are TRANSFER_WRITE
+(VUID-VkMemoryBarrier2-srcAccessMask-03915 and dstAccessMask-03915 hold): a
+copy between textures, a copy between buffers whose bytes meet, and a copy
+between a buffer and a texture. On each, the barrier stays the one call between
+two slabs or chunks, so the barriers per copy and the bytes copied do not move.
+The docs that called it an execution barrier now say a barrier.
+
+Host tests pass (focused slab_barrier_orders_transfer_writes 1/1 and the
+runtime suites), and the Mali-G77 / Kirin 985 device regression matrix with
+PanVK r11 passed with 0 wrong pixels.
+
+Upstream-Status: Submitted https://github.com/steelbrain/metal2vulkan/commit/a4b500a352cdfbd9205ece3e3acc02ed65b975f1
+Signed-off-by: Anees Iqbal <hello@aneesiqbal.ai>
+Signed-off-by: gamal-sherif <gamal-sherif@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/README.md         | 14 +++----
+ crates/metal2vulkan-runtime/src/blit.rs       | 38 ++++++++++++++++---
+ crates/metal2vulkan-runtime/src/tests/blit.rs |  4 +-
+ 3 files changed, 41 insertions(+), 15 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index da01cc913a5f4a503ee1e194bee659e587b7bc10..fcbf8da2cd286825bfd6b1b13b9b40e399e5314e 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -4766,7 +4766,7 @@ while the driver's exit handler waited on a lock, with every runtime thread alre
+   which is what an Apple M3 Max gives. No `vkCmdCopyImage` reads a texel it writes, so the region
+   is cut into slabs along one axis it is shifted on, the axis that takes the fewest. Each slab is
+   no thicker than the shift there, and the slab at the far end of the shift goes first. Each slab
+-  is one `vkCmdCopyImage`, with an execution barrier between two slabs. A shift of one texel takes
++  is one `vkCmdCopyImage`, with a barrier between two slabs. A shift of one texel takes
+   one slab and one barrier per texel of the region's extent on that axis.
+ - Regions of two textures in place over one buffer whose bytes meet copy the same way, each shift
+   that from a destination row to a source row on its bytes, by the row pitch the device reports
+@@ -4777,9 +4777,9 @@ while the driver's exit handler waited on a lock, with every runtime thread alre
+   whose source its destination lies on, the last row first where each destination row lies on a
+   source row after its own, else the first. A row whose destination meets its own source is cut
+   across in slabs no wider than the shift between the two, the far end first; a row on its own
+-  bytes copies nothing. Each row's slab is one `vkCmdCopyImage`, with an execution barrier between
+-  two. Where one destination row lies on a source row before its own and another on one after
+-  its own (rows of two pitches that cross), no such order is taken, and the copy is
++  bytes copies nothing. Each row's slab is one `vkCmdCopyImage`, with a barrier between two.
++  Where one destination row lies on a source row before its own and another on one after its own
++  (rows of two pitches that cross), no such order is taken, and the copy is
+   `Gap::OverlappingCopy` (below).
+ - Two textures whose memory meets where one is placed in a heap (`Device::new_heap_texture`) are
+   aliases. Metal's validation layer takes a copy between aliases in a placement heap only of
+@@ -4843,8 +4843,8 @@ while the driver's exit handler waited on a lock, with every runtime thread alre
+ - A region whose bytes meet those of a texture in place over the buffer (`Buffer::new_texture`),
+   either way, copies as two textures over one buffer do: in slabs, each shift that from a
+   destination row to a source row on its bytes, the region's rows its `bytes_per_row` apart and
+-  the texture's at the row pitch the device reports, as from the source before the copy, an
+-  execution barrier between two slabs. The region on the texture's own texels copies nothing.
++  the texture's at the row pitch the device reports, as from the source before the copy, a
++  barrier between two slabs. The region on the texture's own texels copies nothing.
+   Where the rows meet in no order a cut along one axis keeps, they go one at a time, as between
+   two textures over one buffer. An exported surface's buffer (`Surface::buffer`) and its own
+   plane in place are a buffer and a texture in place over it so: an Apple M3 Max gives the
+@@ -4886,7 +4886,7 @@ while the driver's exit handler waited on a lock, with every runtime thread alre
+   "-[MTLDebugBuffer width]: unrecognized selector"). No `vkCmdCopyBuffer` reads a byte it writes
+   (`VUID-vkCmdCopyBuffer-pRegions-00117`), so the copy goes in chunks no longer than the shift
+   between the two ranges, one `vkCmdCopyBuffer` a chunk, the chunk at the end the shift points to
+-  first, an execution barrier between two: a shift of n bytes takes the size over n commands,
++  first, a barrier between two: a shift of n bytes takes the size over n commands,
+   rounded up. Two ranges on the same bytes copy nothing.
+ - `fill_buffer` is `fillBuffer:range:value:`: one `vkCmdFillBuffer` of the byte in each whole 4-byte
+   word of the range in the bytes shaders reach (in one shape the first word by a
+diff --git a/crates/metal2vulkan-runtime/src/blit.rs b/crates/metal2vulkan-runtime/src/blit.rs
+index 825e597a06ac01620b1edf244b603ec0fbc747dc..ac6144856e4e65a42af2973cfef17297cbb30557 100644
+--- a/crates/metal2vulkan-runtime/src/blit.rs
++++ b/crates/metal2vulkan-runtime/src/blit.rs
+@@ -12,7 +12,7 @@
+ //! the copy with no move but the destination's from undefined. Nothing is copied but the region Metal names.
+ //! Regions whose bytes meet, of one level and slice or of two textures in place over one buffer,
+ //! are the one exception to one command: slabs along one axis, or rows one at a time each cut
+-//! across, one `vkCmdCopyImage` each, an execution barrier between two ([`Slabs`]). Memory a
++//! across, one `vkCmdCopyImage` each, a barrier between two ([`Slabs`]). Memory a
+ //! texture placed in a heap shares with the other side is an alias of it, which Metal's
+ //! validation copies between only for entire texture surfaces (`Refusal::AliasingCopy`), and a
+ //! whole level into a whole level between two heap textures is in no order a copy command keeps
+@@ -237,7 +237,7 @@ impl BlitCommandEncoder {
+     /// between the regions there (between two textures over one buffer, from each destination
+     /// row to each source row on its bytes: in rows along y, in whole texels along x), so that its
+     /// two regions share no byte, one `vkCmdCopyImage` a slab and the far end of the shift first,
+-    /// an execution barrier between two slabs. The axis is the one of fewest slabs; a shift of one
++    /// a barrier between two slabs. The axis is the one of fewest slabs; a shift of one
+     /// texel takes one slab a texel. Rows of two textures over one buffer that no cut along one
+     /// axis orders (a destination row across the end of its own source row and the start of the
+     /// next, or rows of two pitches) go one at a time, each before every row whose source its
+@@ -641,7 +641,7 @@ impl BlitCommandEncoder {
+     /// surfaces, or when copying between buffers"): the copy leaves the source's bytes from before
+     /// it, as memmove does and an Apple M3 Max does, in chunks no longer than the shift between
+     /// the two ranges, one `vkCmdCopyBuffer` a chunk, the chunk at the end the shift points to
+-    /// first, an execution barrier between two; a shift of `n` bytes takes `size / n` commands,
++    /// first, a barrier between two; a shift of `n` bytes takes `size / n` commands,
+     /// rounded up. The same bytes copy nothing.
+     ///
+     /// Err: [`Refusal::OtherDevice`] for another device's buffer; [`Refusal::BufferCopyRange`] for
+@@ -1509,12 +1509,21 @@ impl Drop for BlitCommandEncoder {
+     }
+ }
+ 
+-/// The barrier between two slabs of a copy ([`Slabs`]): an execution dependency, every hazard
+-/// between them a write after a read, as no slab reads a byte an earlier one wrote.
++/// The barrier between two slabs of a copy ([`Slabs`]) or two chunks of a copy between buffers
++/// ([`BufferChunks`]), copy stage to copy stage. No slab reads a byte an earlier one wrote, so
++/// every hazard between two is a write after a read, which the execution dependency orders. Each
++/// slab's writes are also made available and visible to the next one's (`TRANSFER_WRITE` on both
++/// sides). By the addressing of a copy between a buffer and an image (the Vulkan specification's
++/// "Copying Data Between Buffers and Images"), no two slabs of a copy write the same byte, as
++/// slabs across a region's rows each write a part of every row; Vulkan's synchronization
++/// validation reports two such slabs of a copy into a buffer as a write after a write all the
++/// same, and the memory dependency orders that.
+ fn between() -> vk::MemoryBarrier2<'static> {
+     vk::MemoryBarrier2::default()
+         .src_stage_mask(vk::PipelineStageFlags2::COPY)
++        .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+         .dst_stage_mask(vk::PipelineStageFlags2::COPY)
++        .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+ }
+ 
+ /// The barrier after a blit's write: the write visible to every later command.
+@@ -1904,7 +1913,7 @@ pub(crate) fn buffer_to_buffer(
+ /// them, so that no command's source and destination share a byte
+ /// (`VUID-vkCmdCopyBuffer-pRegions-00117`), and the chunk at the end the shift points to goes
+ /// first, so that no chunk reads a byte an earlier one wrote: every hazard between two chunks is a
+-/// write after a read, which an execution barrier between them orders ([`between`]).
++/// write after a read, which the barrier between them orders ([`between`]).
+ #[derive(Clone, Copy, Debug)]
+ pub(crate) struct BufferChunks {
+     pub(crate) from: u64,
+@@ -2501,3 +2510,20 @@ fn filtered(emulation: FormatEmulation) -> bool {
+             | FormatEmulation::XChannel
+     )
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::between;
++    use ash::vk;
++
++    /// The barrier between slabs or chunks orders both sides' transfer writes, so a copy's
++    /// write-after-write hazard is a memory dependency and not an execution dependency alone.
++    #[test]
++    fn slab_barrier_orders_transfer_writes() {
++        let barrier = between();
++        assert_eq!(barrier.src_stage_mask.as_raw(), vk::PipelineStageFlags2::COPY.as_raw());
++        assert_eq!(barrier.dst_stage_mask.as_raw(), vk::PipelineStageFlags2::COPY.as_raw());
++        assert_eq!(barrier.src_access_mask.as_raw(), vk::AccessFlags2::TRANSFER_WRITE.as_raw());
++        assert_eq!(barrier.dst_access_mask.as_raw(), vk::AccessFlags2::TRANSFER_WRITE.as_raw());
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/tests/blit.rs b/crates/metal2vulkan-runtime/src/tests/blit.rs
+index 198d86a62d9b5ce2bd6377c638639f16e6f36079..f3d5b5dda6379c285bfa0c751da795bfb3be785c 100644
+--- a/crates/metal2vulkan-runtime/src/tests/blit.rs
++++ b/crates/metal2vulkan-runtime/src/tests/blit.rs
+@@ -3402,8 +3402,8 @@ pub(crate) mod on_device {
+     /// destination 4 or 4096 bytes past the source and the source past the destination (probe
+     /// `overlapping_alias_copies.m` in the conformance crate, job m3-max-81544), where Metal's
+     /// validation names a copy between buffers among the defined copies between aliases. Each
+-    /// shift takes chunks no longer than itself, one copy command a chunk, an execution barrier
+-    /// between two: a blit barrier a chunk more than a copy's one. Two ranges on the same bytes
++    /// shift takes chunks no longer than itself, one copy command a chunk, a barrier between
++    /// two: a blit barrier a chunk more than a copy's one. Two ranges on the same bytes
+     /// copy nothing. One buffer's ranges whose bytes meet stay refused
+     /// (`Refusal::BufferCopyOverlap`), and record nothing.
+     #[test]

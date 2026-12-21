@@ -3,8 +3,8 @@
 #
 #   * The Mac-made parts (camera provider, speaker driver, IPA installer, DNS bridge, location
 #     daemon and the Metal bundles) are taken from tiann/iDroid's own build of the same sources
-#     — the `ios` artifact of upstream run 50593709449 (commit 5d8ee84, identical ios inputs to
-#     6071077 / v0.11.0+) — instead of a Mac run of ours. A guard under "iOS parts (from upstream's
+#     — the `ios` artifact of upstream run 50742288947 (commit 484c6744, identical ios inputs to
+#     2a991cb) — instead of a Mac run of ours. A guard under "iOS parts (from upstream's
 #     build of the same sources)" fails the run loudly if the files those parts are built from ever
 #     differ, so a stale artifact can never slip into an APK.
 #
@@ -133,7 +133,7 @@ jobs:
           key: android-signing-key-v2
 
       # The ios parts: from this repository's cache where they are kept, else tiann/iDroid's own
-      # build of the same sources (the ios artifact of upstream run 50593709449 / 5d8ee84),
+      # build of the same sources (the ios artifact of upstream run 50742288947 / 484c6744),
       # kept here after.
       - name: iOS parts key
         id: ioskey
@@ -157,15 +157,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           # Fail loudly rather than ship stale parts: the files these are built from must match
-          # upstream 6071077 / 5d8ee84 (run 50593709449) exactly.
-          EXPECTED_HASH="e9ef825e3081e088b8d078580e5dc38663589a3a04f7d3346d02240686ee3726"
+          # upstream 2a991cb / 484c6744 (run 50742288947) exactly.
+          EXPECTED_HASH="efbeb37005226780f804079f6d7bfefe3e829aa09ec9d03a2f2d56c6fb744343"
           if [ "${{ steps.ioskey.outputs.hash }}" != "$EXPECTED_HASH" ]; then
-            echo "::error::the ios inputs hash (${{ steps.ioskey.outputs.hash }}) differs from expected ($EXPECTED_HASH, upstream run 50593709449):" \
+            echo "::error::the ios inputs hash (${{ steps.ioskey.outputs.hash }}) differs from expected ($EXPECTED_HASH, upstream run 50742288947):" \
               "a Mac build of the new sources is needed before this APK can be built"
             exit 1
           fi
           mkdir -p build/ios
-          gh run download 50593709449 -R tiann/iDroid -n ios -D build/ios
+          gh run download 50742288947 -R tiann/iDroid -n ios -D build/ios
           test -f build/ios/ios.tar
       - uses: actions/cache/save@v6
         if: steps.kept.outputs.cache-hit != 'true'

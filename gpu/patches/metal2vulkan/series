@@ -111,4 +111,11 @@ link-allow-half-to-float-vertex-to-fragment-varyings.patch
 Runtime-keep-queued-index-releases-ahead-of-views.patch
 Forward-scalar-fragment-colors-from-known-struct-mem.patch
 Runtime-cache-permanent-graphics-pipeline-creation-f.patch
+Runtime-store-explicit-YCbCr-render-targets.patch
 Runtime-disable-optimal-color-AFBC-on-PanVK.patch
+Pull-scaled-vertex-attributes-missing-fixed-function.patch
+Runtime-avoid-multisample-tile-reads-on-PowerVR-buil.patch
+Runtime-keep-XR10-surface-alpha-in-views-and-feedbac.patch
+Runtime-skip-the-fetch-restart-before-a-rendering-in.patch
+Runtime-a-slot-a-function-only-queries-is-no-read-of.patch
+Runtime-a-copy-s-slab-barrier-orders-each-slab-s-wri.patch

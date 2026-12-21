@@ -1,0 +1,245 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: gamal-sherif <gamal-sherif@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 14:45:00 +0700
+Subject: [PATCH] Runtime: skip the fetch restart before a rendering instance's
+ first draw
+
+On a device without rasterization order, a framebuffer-fetch draw is split one
+triangle at a time, and order_fetch_split() ends and begins the rendering
+instance before every split draw. Before the first draw of a rendering instance,
+no draw has run yet, so the in-place load-to-read barrier (in_place_ordered(),
+with in_place_first_pending) already orders the pass load before this draw's
+reads. Restarting there only stores and reloads every attachment over the whole
+render area.
+
+Skip the restart when no draw has run in the current rendering instance and
+the next draw's fetches can all be read in place in this pass: every fetched
+colour is an in-place input of its own pass (own_inputs(), in_place_colors(),
+an in-place target and Direct, AlphaInRed or ExtendedRangeUnorm emulation), the
+pass's pixel regions qualify, and no write, owed barrier or shadow copy relies
+on the restart. Count the skip in Metric::FetchRestartsSkipped.
+
+On the metalfetch_overlap_read0_noseed workload on Mali-G77 / Kirin 985 with
+PanVK r11, this removed the baseline's two rendering restarts (2 -> 0 over two
+runs) and produced identical output (0 wrong pixels). Full-UI FPS gain was not
+measured.
+
+Upstream-Status: Pending
+Signed-off-by: gamal-sherif <gamal-sherif@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/counters.rs   |  9 +--
+ .../src/render_encoder.rs                     | 62 +++++++++++++++++++
+ .../metal2vulkan-runtime/src/tests/fetch.rs   | 44 ++++++++-----
+ 3 files changed, 97 insertions(+), 18 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
+index 66315fb982d7bfc2da65981a5da09b10ef89f47c..c3b3ac7280f253e0670a5eb020e54cdd71467831 100644
+--- a/crates/metal2vulkan-runtime/src/counters.rs
++++ b/crates/metal2vulkan-runtime/src/counters.rs
+@@ -4930,10 +4930,11 @@ pub struct Metrics {
+     /// moves of attachments to the feedback layout or of heap textures, and an execution's count
+     /// kernel. No Metal counterpart: a Metal render encoder is one pass.
+     pub rendering_interrupts: u64,
+-    /// Restarts skipped before a split framebuffer fetch: an earlier split in the same
+-    /// rendering ordered the load, the previous split fetched every required colour and
+-    /// no intervening ordinary draw could have written a pixel the fetch reads
+-    /// (`crate::render_encoder`). No Metal counterpart.
++    /// Restarts skipped before a split framebuffer fetch: either the first split of a rendering
++    /// instance whose fetches are all read in place, with no earlier draw, write, owed barrier or
++    /// shadow copy needing the restart, or a later split whose earlier split ordered the load,
++    /// which fetched every required colour, and after which no intervening ordinary draw could
++    /// have written a pixel the fetch reads (`crate::render_encoder`). No Metal counterpart.
+     pub fetch_restarts_skipped: u64,
+     /// Mesh draws refused because an object or mesh threadgroup was within Metal's maximum for its
+     /// stage and past the state's on this device, which the stage's Vulkan limits hold
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 240dea6763cc64dfd849d280993611cb578fe8fc..066d791f92d123f3824b35d9c053aab66bc90bb7 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -3269,6 +3269,42 @@ impl RenderCommandEncoder {
+         Ok(())
+     }
+ 
++    /// Whether the current draw's framebuffer fetches are all read in place: the pass is
++    /// in its own-inputs form, every fetched colour is one the pipeline reads through its
++    /// input attachment (`Draws::in_place_colors`), and each has a target the pass renders
++    /// as its own input with an in-place emulation (`crate::render_pass::own_input`).
++    /// Conservative: a draw with no fetched colours, or any colour that could take the
++    /// shadow path, returns false.
++    fn fetch_reads_in_place(&self) -> bool {
++        if !self.own_inputs() {
++            return false;
++        }
++        let Some(state) = &self.pipeline else {
++            return false;
++        };
++        let draws = &state.inner.compiled.draws;
++        if draws.fetched.is_empty() {
++            return false;
++        }
++        draws.fetched.iter().all(|&color| {
++            draws.in_place_colors & 1u8.checked_shl(color).unwrap_or(0) != 0
++                && self
++                    .pass
++                    .colors
++                    .get(color as usize)
++                    .and_then(Option::as_ref)
++                    .is_some_and(|target| {
++                        crate::render_pass::own_input(target)
++                            && matches!(
++                                target.texture.emulation(),
++                                FormatEmulation::Direct
++                                    | FormatEmulation::AlphaInRed
++                                    | FormatEmulation::ExtendedRangeUnorm
++                            )
++                    })
++        })
++    }
++
+     /// Whether a by-region barrier orders a read at a fragment's own pixel after every earlier
+     /// write of the pass at that pixel: in a pass of one layer and one sample, whose framebuffer
+     /// regions are each one pixel. In a layered pass the layer a read reaches is not its
+@@ -3348,6 +3384,13 @@ impl RenderCommandEncoder {
+     /// Restart before splitting a framebuffer-fetch draw. `ordered` clears `drew`, so first
+     /// mark pending writes stale in case a fetched attachment uses a shadow.
+     ///
++    /// The first split of a rendering instance skips the restart where no draw has run in the
++    /// instance yet, the pass has one layer and one sample, no write, owed barrier or shadow copy
++    /// needs one, and every fetched colour is read in place: the in-place load-to-read barrier
++    /// orders the pass load. A later split skips where the draw before was itself a split draw
++    /// that fetched all the colours this one fetches and no intervening ordinary draw could have
++    /// written a pixel it reads.
++    ///
+     /// The in-pass barrier orders each split piece after earlier pieces. An intervening
+     /// ordinary draw needs a restart if it may have written a pixel this fetch reads.
+     /// Keep the union of those writes across disjoint splits. A newly fetched colour
+@@ -3368,6 +3411,25 @@ impl RenderCommandEncoder {
+         if self.drew {
+             self.shadowed.iter_mut().for_each(Shadowed::barrier);
+         }
++        // No draw has run in this rendering instance yet: there is nothing to order before
++        // this fetch, and the in-place read still orders the pass load and any earlier writes
++        // with its by-region barrier (`in_place_ordered`, `in_place_first_pending`). Skipping
++        // the restart avoids storing and reloading every attachment on the first split fetch
++        // draw. Only skip when this draw reads all fetched colours in place, so no shadow copy
++        // or feedback move relies on the restart.
++        if !self.drew_here
++            && !self.wrote
++            && !self.owed
++            && self.pixel_regions()
++            && self.shadowed.is_empty()
++            && self.fetch_reads_in_place()
++        {
++            self.pixel_owed = true;
++            if let Some(building) = self.building.as_mut() {
++                building.count(Metric::FetchRestartsSkipped);
++            }
++            return Ok(0);
++        }
+         if self.drew_here
+             && hazards != FETCH_RESTART
+             && (hazards == 0 || (!self.owed && !self.wrote && hazards & self.scissor_cells() == 0))
+diff --git a/crates/metal2vulkan-runtime/src/tests/fetch.rs b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+index bb00a6d210e226e0d3aa99dc233ebb5f5cccccf4..331e65387c525098777c0d950e35f2988a41e988 100644
+--- a/crates/metal2vulkan-runtime/src/tests/fetch.rs
++++ b/crates/metal2vulkan-runtime/src/tests/fetch.rs
+@@ -378,8 +378,9 @@ pub(crate) mod on_device {
+                 let mut encoder = command.render_command_encoder(&pass).unwrap();
+                 encoder.set_vertex_buffer(Some(&xyz), 0, 0).unwrap();
+                 encoder.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
+-                // The first split orders the load. Columns 6–7 are clear of both writes,
+-                // but column 1 overlaps the first even after the second split.
++                // The first split orders the load with the in-pass barrier. Columns 6-7 are
++                // clear of both writes, but column 1 overlaps the first even after the second
++                // split.
+                 for (pipeline, x, width, n) in [
+                     (&fetch, 0, 8, 6),
+                     (&seed, 0, 2, 3),
+@@ -414,9 +415,14 @@ pub(crate) mod on_device {
+                 let after = counters.metrics();
+                 assert_eq!(
+                     after.fetch_restarts_skipped - before.fetch_restarts_skipped,
+-                    1
++                    2,
++                    "{name}: the first and disjoint split skip their restarts"
++                );
++                assert_eq!(
++                    after.rendering_interrupts - before.rendering_interrupts,
++                    1,
++                    "{name}: one restart for the overlapping or whole fetch"
+                 );
+-                assert_eq!(after.rendering_interrupts - before.rendering_interrupts, 2);
+                 // One triangle maps n to 3n + 1 in each lane, two to 9n + 4.
+                 let (one, four) = if last == 6 { (13, 40) } else { (4, 13) };
+                 let row: Vec<_> = [1u32, one, four, 4, 1, 1, 40, 40]
+@@ -473,6 +479,10 @@ pub(crate) mod on_device {
+                 counted.in_place_reads, 2,
+                 "{name}: one input read per triangle"
+             );
++            assert_eq!(
++                counted.interrupts, 0,
++                "{name}: the first split relies on the load-to-read barrier"
++            );
+             assert_eq!(counted.copies, 0, "{name}: no shadow copies");
+             let texel: Vec<u8> = [4u32, 8, 12, 25]
+                 .into_iter()
+@@ -505,8 +515,8 @@ pub(crate) mod on_device {
+             );
+             assert_eq!(
+                 counters.metrics().fetch_restarts_skipped - before,
+-                1,
+-                "{name}: only the second draw can skip its restart"
++                2,
++                "{name}: both split draws skip their restart"
+             );
+             let texel: Vec<u8> = [40u32, 80, 120, 241]
+                 .into_iter()
+@@ -587,9 +597,14 @@ pub(crate) mod on_device {
+                 drew.unwrap_or_else(|error| panic!("{what}: {error}"));
+                 let skipped = device.counters().metrics().fetch_restarts_skipped - before;
+                 let fetches = 2 * draws * triangles;
+-                assert_eq!(counted.in_place_reads, u64::from(fetches), "{what}: reads");
++                assert_eq!(
++                    counted.in_place_reads, u64::from(fetches), "{what}: reads"
++                );
++                assert_eq!(
++                    counted.interrupts, 0, "{what}: no split restart"
++                );
+                 assert_eq!(counted.copies, 0, "{what}: no shadow copies");
+-                assert_eq!(skipped, u64::from(draws - 1), "{what}: restarts left out");
++                assert_eq!(skipped, u64::from(draws), "{what}: restarts left out");
+                 assert_eq!(read(&color, 16), counted_texels(fetches), "{what}");
+             }
+         });
+@@ -753,13 +768,13 @@ define <4 x i32> @add_both(<4 x i32> %color, <4 x i32> %saved) memory(none) {
+             );
+             assert_eq!(
+                 after.rendering_interrupts - before.rendering_interrupts,
+-                1,
+-                "{name}: only the first split restarts"
++                0,
++                "{name}: no split restarts"
+             );
+             assert_eq!(
+                 after.fetch_restarts_skipped - before.fetch_restarts_skipped,
+-                1,
+-                "{name}: the second draw needs no restart"
++                2,
++                "{name}: both split draws skip their restart"
+             );
+             let texel: Vec<u8> = [0u32, 0, 0, 1]
+                 .into_iter()
+@@ -1025,10 +1040,11 @@ define <4 x i32> @add_both(<4 x i32> %color, <4 x i32> %saved) memory(none) {
+                 let mut row = texel.repeat(SIDE as usize);
+                 row[..left as usize * 16].fill(0);
+                 assert_eq!(read(&colors[0], 16), row.repeat(SIDE as usize), "{what}");
+-                // The first split also restarts to order the load.
++                // The first split relies on the load-to-read barrier; only the first
++                // fetch adding a colour restarts.
+                 assert_eq!(
+                     after.rendering_interrupts - before.rendering_interrupts,
+-                    u64::from(vertices == 4) + 1,
++                    1,
+                     "{what}: restarts"
+                 );
+             }
